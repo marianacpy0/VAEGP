@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""
+vtp_to_usd.py - Convert ONE impeller-passage .vtp file into a USD point cloud.
+
+What it does
+  1. Reads the .vtp with pyvista.
+  2. Keeps only the surface points you ask for (default: blade + hub), using the
+     0/1 mask arrays in the file (blade, hub, shroud, inlet, outlet, periodic).
+  3. Randomly thins the points (default: keep 1 in 8) so Omniverse stays fast.
+  4. Computes, for p, T, rho and velocity magnitude (from u, v, w):
+        truth (CFD), *_pred (surrogate), *_err (pred - truth).
+  5. Writes a USD file with:
+        /Impeller/Sectors            PointInstancer (13 copies around the shaft axis)
+        /Impeller/Sectors/Passage    UsdGeomPoints, colored by the chosen quantity,
+                                     plus every field stored as a primvar so a
+                                     Kit extension can recolor without re-reading the .vtp.
+
+Usage
+  pip install pyvista usd-core matplotlib
+  python vtp_to_usd.py "your_file.vtp"
+  python vtp_to_usd.py "your_file.vtp" --show T --source err --decimate 4
+  python vtp_to_usd.py "your_file.vtp" --surfaces blade,hub,shroud
+"""
+import argparse
+import os
+import sys
+
+import numpy as np
+
+SCALARS = ["p", "T", "rho"]
+QUANTITIES = SCALARS + ["vmag"]
+SOURCES = ["truth", "pred", "err"]
+
+
+# --------------------------------------------------------------------------
+# Reading
+# --------------------------------------------------------------------------
+def read_vtp(path):
+    import pyvista as pv
+
+    mesh = pv.read(path)
+    points = np.asarray(mesh.points, dtype=np.float32)
+    data = {k: np.asarray(mesh.point_data[k]) for k in mesh.point_data.keys()}
+    return points, data
+
+
+# --------------------------------------------------------------------------
+# Pure numpy processing (no USD needed)
+# --------------------------------------------------------------------------
+def select_points(data, surfaces, decimate, seed=0):
+    """Return (all selected indices, thinned indices)."""
+    n = len(data["p"])
+    mask = np.zeros(n, dtype=bool)
+    for s in surfaces:
+        if s not in data:
+            raise KeyError(f"Surface mask '{s}' not in file. Available: {sorted(data)}")
+        mask |= data[s] > 0.5
+    idx_all = np.flatnonzero(mask)
+    if idx_all.size == 0:
+        raise ValueError("No points selected - check --surfaces")
+    if decimate > 1:
+        rng = np.random.default_rng(seed)
+        keep = rng.choice(idx_all, size=max(1, idx_all.size // decimate), replace=False)
+        keep.sort()
+    else:
+        keep = idx_all
+    return idx_all, keep
+
+
+def point_width(points, data, idx_all, n_keep, scale):
+    """Point size ~ spacing between kept points, so the cloud looks like a surface."""
+    if "area" in data:
+        total_area = float(data["area"][idx_all].sum())
+    else:
+        sel = points[idx_all]
+        diag = float(np.linalg.norm(sel.max(0) - sel.min(0)))
+        total_area = diag * diag
+    spacing = np.sqrt(total_area / max(n_keep, 1))
+    return float(scale * spacing)
+
+
+def build_fields(data, idx):
+    """truth / pred / err for p, T, rho and |V|."""
+    f = {}
+    for q in SCALARS:
+        t = data[q][idx].astype(np.float32)
+        p = data[q + "_pred"][idx].astype(np.float32)
+        f[q], f[q + "_pred"], f[q + "_err"] = t, p, p - t
+
+    def vmag(suffix):
+        s = np.zeros(idx.size, dtype=np.float64)
+        for c in "uvw":
+            s += data[c + suffix][idx].astype(np.float64) ** 2
+        return np.sqrt(s).astype(np.float32)
+
+    vt, vp = vmag(""), vmag("_pred")
+    f["vmag"], f["vmag_pred"], f["vmag_err"] = vt, vp, vp - vt
+    return f
+
+
+def value_ranges(fields, lo=1.0, hi=99.0):
+    """Color ranges. Truth and pred share one range so they compare fairly.
+    Errors use a symmetric range around 0."""
+    r = {}
+    for q in QUANTITIES:
+        both = np.concatenate([fields[q], fields[q + "_pred"]])
+        a, b = np.percentile(both, [lo, hi])
+        r[q] = (float(a), float(b))
+        m = float(np.percentile(np.abs(fields[q + "_err"]), hi))
+        r[q + "_err"] = (-m, m)
+    return r
+
+
+def colorize(values, vmin, vmax, cmap):
+    import matplotlib
+
+    t = np.clip((values - vmin) / max(vmax - vmin, 1e-12), 0.0, 1.0)
+    return matplotlib.colormaps[cmap](t)[:, :3].astype(np.float32)
+
+
+def sector_span(points, axis):
+    """Angular extent (degrees) of the points around the shaft axis.
+    One passage of a 13-blade wheel should be about 27.69 deg."""
+    a, b = {"x": (1, 2), "y": (2, 0), "z": (0, 1)}[axis]
+    ang = np.arctan2(points[:, b], points[:, a])
+    center = np.angle(np.mean(np.exp(1j * ang)))
+    d = np.angle(np.exp(1j * (ang - center)))
+    r = np.hypot(points[:, a], points[:, b])
+    return float(np.degrees(d.max() - d.min())), float(r.min()), float(r.max())
+
+
+# --------------------------------------------------------------------------
+# USD writing
+# --------------------------------------------------------------------------
+def write_usd(out_path, pts, fields, colors, width, ranges, meta, sectors, axis):
+    from pxr import Gf, Sdf, Usd, UsdGeom, Vt
+
+    stage = Usd.Stage.CreateNew(out_path)
+    if axis in ("y", "z"):
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.y if axis == "y" else UsdGeom.Tokens.z)
+
+    root = UsdGeom.Xform.Define(stage, "/Impeller")
+    stage.SetDefaultPrim(root.GetPrim())
+    for k, v in meta.items():
+        if isinstance(v, str):
+            root.GetPrim().CreateAttribute(k, Sdf.ValueTypeNames.String).Set(v)
+        else:
+            root.GetPrim().CreateAttribute(k, Sdf.ValueTypeNames.Double).Set(float(v))
+
+    inst = UsdGeom.PointInstancer.Define(stage, "/Impeller/Sectors")
+    proto = UsdGeom.Points.Define(stage, "/Impeller/Sectors/Passage")
+
+    n = pts.shape[0]
+    proto.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(pts, dtype=np.float32)))
+    proto.CreateWidthsAttr(Vt.FloatArray.FromNumpy(np.full(n, width, dtype=np.float32)))
+    mn, mx = pts.min(0), pts.max(0)
+    proto.CreateExtentAttr(Vt.Vec3fArray([Gf.Vec3f(*map(float, mn)), Gf.Vec3f(*map(float, mx))]))
+    proto.CreateDisplayColorPrimvar(UsdGeom.Tokens.vertex).Set(
+        Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(colors, dtype=np.float32))
+    )
+
+    # raw fields as primvars (primvars:p, primvars:p_pred, primvars:p_err, ...)
+    api = UsdGeom.PrimvarsAPI(proto)
+    for name, arr in fields.items():
+        pv = api.CreatePrimvar(name, Sdf.ValueTypeNames.FloatArray, UsdGeom.Tokens.vertex)
+        pv.Set(Vt.FloatArray.FromNumpy(np.ascontiguousarray(arr, dtype=np.float32)))
+
+    # color ranges, so a UI can reuse exactly the same scale
+    for name, (a, b) in ranges.items():
+        proto.GetPrim().CreateAttribute(f"range_{name}", Sdf.ValueTypeNames.Float2).Set(
+            Gf.Vec2f(float(a), float(b))
+        )
+
+    # instancing: N copies rotated around the shaft axis through the origin
+    inst.CreatePrototypesRel().AddTarget(proto.GetPath())
+    axis_vec = {"x": Gf.Vec3d(1, 0, 0), "y": Gf.Vec3d(0, 1, 0), "z": Gf.Vec3d(0, 0, 1)}[axis]
+    orients = []
+    for k in range(sectors):
+        q = Gf.Rotation(axis_vec, k * 360.0 / sectors).GetQuat()
+        im = q.GetImaginary()
+        orients.append(Gf.Quath(float(q.GetReal()), Gf.Vec3h(float(im[0]), float(im[1]), float(im[2]))))
+    inst.CreateProtoIndicesAttr(Vt.IntArray([0] * sectors))
+    inst.CreatePositionsAttr(Vt.Vec3fArray([Gf.Vec3f(0, 0, 0)] * sectors))
+    inst.CreateOrientationsAttr(Vt.QuathArray(orients))
+
+    stage.GetRootLayer().Save()
+
+
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Convert a .vtp passage to a USD point cloud")
+    ap.add_argument("vtp")
+    ap.add_argument("-o", "--out", help="output .usdc/.usda (default: <input name>.usdc)")
+    ap.add_argument("--surfaces", default="blade,hub",
+                    help="comma list of mask arrays to keep: blade,hub,shroud,inlet,outlet,periodic")
+    ap.add_argument("--decimate", type=int, default=8, help="keep 1 in N points (default 8)")
+    ap.add_argument("--sectors", type=int, default=13, help="number of passages around the wheel")
+    ap.add_argument("--axis", default="z", choices=["x", "y", "z"], help="shaft axis (default z)")
+    ap.add_argument("--show", default="p", choices=QUANTITIES, help="quantity used for the default color")
+    ap.add_argument("--source", default="pred", choices=SOURCES, help="truth (CFD), pred (surrogate) or err")
+    ap.add_argument("--width-scale", type=float, default=1.2, help="point size vs. point spacing")
+    ap.add_argument("--seed", type=int, default=0)
+    args = ap.parse_args(argv)
+
+    out = args.out or os.path.splitext(os.path.basename(args.vtp))[0] + ".usdc"
+    surfaces = [s.strip() for s in args.surfaces.split(",") if s.strip()]
+
+    print(f"Reading {args.vtp} ...")
+    points, data = read_vtp(args.vtp)
+    print(f"  {points.shape[0]:,} points, {len(data)} point arrays")
+
+    idx_all, keep = select_points(data, surfaces, args.decimate, args.seed)
+    pts = points[keep]
+    print(f"  surfaces {surfaces}: {idx_all.size:,} points -> kept {keep.size:,}")
+
+    span, rmin, rmax = sector_span(points[idx_all], args.axis)
+    print(f"  angular span around {args.axis}-axis: {span:.2f} deg "
+          f"(one passage of 13 = {360/13:.2f}); radius {rmin:.3f} to {rmax:.3f}")
+
+    width = point_width(points, data, idx_all, keep.size, args.width_scale)
+    fields = build_fields(data, keep)
+    ranges = value_ranges(fields)
+
+    key = args.show if args.source == "truth" else f"{args.show}_{args.source}"
+    rng_key = f"{args.show}_err" if args.source == "err" else args.show
+    cmap = "coolwarm" if args.source == "err" else "turbo"
+    colors = colorize(fields[key], *ranges[rng_key], cmap)
+    print(f"  coloring by {key}, range {ranges[rng_key][0]:.4g} .. {ranges[rng_key][1]:.4g}, point width {width:.4g}")
+
+    meta = {"source_file": os.path.basename(args.vtp), "shown": key}
+    for k in ("mu_op", "phi_op", "mu_des", "phi_des"):
+        if k in data:
+            meta[k] = float(np.asarray(data[k]).ravel()[0])
+
+    write_usd(out, pts, fields, colors, width, ranges, meta, args.sectors, args.axis)
+    print(f"Wrote {out}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
