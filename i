@@ -10,6 +10,447 @@ Follows the team's 360_impeller.py conventions:
   * speed  = sqrt(u^2 + v^2 + w^2)
   * colour limits = 0.5 / 99.5 percentiles, shared by truth and pred, and by BOTH impellers
   * turbo colormap for fields, a symmetric diverging map for diff / relerr
+  * works from a surface mesh if the .vtp has one; if the file only holds points, it builds
+    the wheel from dense sized points (--mode points) that read as a surface
+
+What it writes
+  /Wheel
+    /Prototypes/Imp1/{blade,hub,shroud}   one passage each (meshes, vertex colors)
+    /Prototypes/Imp2/{blade,hub,shroud}
+    /Imp1/Sector_00 .. Sector_12          instanceable references, rotated about the axis
+    /Imp2/Sector_00 .. Sector_12
+    /Looks/FieldMat                       flat (unlit) material that shows the vertex colors
+    /Cameras/AxialCam                     orthographic, looking down the shaft (like the figure)
+    /Cameras/ObliqueCam                   3/4 view for the 3D shots
+
+Usage
+  python vtp_to_usd_wheel.py imp1_flow_001.vtp imp2_flow_002.vtp
+  python vtp_to_usd_wheel.py imp1.vtp imp2.vtp --show T --source diff
+  python vtp_to_usd_wheel.py imp1.vtp imp2.vtp --show p --source pred --clim 0.95 1.08
+  python vtp_to_usd_wheel.py imp1.vtp imp2.vtp --target-tris 0        # no thinning (heavy!)
+"""
+import argparse
+import os
+import sys
+
+import numpy as np
+
+QUANTITIES = ["p", "T", "speed"]
+SOURCES = ["truth", "pred", "diff", "relerr"]
+
+
+# --------------------------------------------------------------------------
+# Reading
+# --------------------------------------------------------------------------
+def edges_to_triangles(edges, n, chunk=1_000_000):
+    """Recover the triangles of a triangle mesh that is stored only as edges
+    (e.g. a graph with each edge listed in both directions): every 3-cycle u<v<w
+    with edges (u,v), (v,w), (u,w) is one triangle."""
+    e = np.sort(np.asarray(edges, dtype=np.int64), axis=1)
+    e = e[e[:, 0] != e[:, 1]]
+    key = np.unique(e[:, 0] * n + e[:, 1])          # unique undirected edges, sorted
+    src, dst = key // n, key % n
+    start = np.searchsorted(src, np.arange(n + 1))  # edges leaving node i: start[i]..start[i+1]
+    deg = np.diff(start)
+    out = []
+    for i0 in range(0, len(src), chunk):
+        s, d = src[i0:i0 + chunk], dst[i0:i0 + chunk]
+        cnt = deg[d]                                 # candidates w: higher neighbours of d
+        total = int(cnt.sum())
+        if total == 0:
+            continue
+        ei = np.repeat(np.arange(len(s)), cnt)
+        offs = np.arange(total) - np.repeat(np.cumsum(cnt) - cnt, cnt)
+        w = dst[start[d[ei]] + offs]
+        k = s[ei] * n + w
+        pos = np.minimum(np.searchsorted(key, k), len(key) - 1)
+        ok = key[pos] == k
+        out.append(np.stack([s[ei][ok], d[ei][ok], w[ok]], axis=1))
+    if not out:
+        return np.zeros((0, 3), dtype=np.int32)
+    return np.concatenate(out).astype(np.int32)
+
+
+def mesh_triangles(mesh, path=""):
+    """Triangles from whatever the PolyData holds: polygons, or edges only."""
+    faces = np.asarray(mesh.faces)
+    if faces.size:
+        if faces.size % 4 != 0 or not (faces[::4] == 3).all():
+            faces = np.asarray(mesh.triangulate().faces)
+        return faces.reshape(-1, 4)[:, 1:].astype(np.int32)
+    lines = np.asarray(mesh.lines)
+    if lines.size and lines.size % 3 == 0 and (lines[::3] == 2).all():
+        print(f"  no polygons: the file stores {lines.size // 3:,} edges; rebuilding triangles ...")
+        tris = edges_to_triangles(lines.reshape(-1, 3)[:, 1:], mesh.n_points)
+        if len(tris):
+            return tris
+    print(f"  no triangles or edges in {path}: cells={mesh.n_cells:,}, polygon-array={faces.size:,}, "
+          f"line-array={lines.size:,}, vertex-array={np.asarray(mesh.verts).size:,}  -> treating as a point cloud")
+    return None
+
+
+def read_vtp(path):
+    """-> points (N,3) float32, triangles (M,3) int32, dict of point arrays."""
+    import pyvista as pv
+
+    mesh = pv.read(path)
+    pts = np.asarray(mesh.points, dtype=np.float32)
+    data = {k: np.asarray(mesh.point_data[k]) for k in mesh.point_data.keys()}
+    tris = mesh_triangles(mesh, path)
+    return pts, tris, data
+
+
+# --------------------------------------------------------------------------
+# Fields (team conventions)
+# --------------------------------------------------------------------------
+def field_key(q, source):
+    return {"truth": q, "pred": f"{q}_pred",
+            "diff": f"{q}_minus_{q}_pred", "relerr": f"{q}_rel_perc_error"}[source]
+
+
+def quantity_fields(data, q):
+    if q == "speed":
+        t = np.sqrt(sum(data[c].astype(np.float64) ** 2 for c in "uvw"))
+        pr = np.sqrt(sum(data[c + "_pred"].astype(np.float64) ** 2 for c in "uvw"))
+        thr = 1.0e-3
+    else:
+        t = data[q].astype(np.float64)
+        pr = data[q + "_pred"].astype(np.float64)
+        thr = float(np.finfo(np.float64).eps)
+    diff = t - pr
+    rel = np.zeros_like(diff)
+    np.divide(100.0 * diff, t, out=rel, where=np.abs(t) > thr)
+    f = {q: t, q + "_pred": pr, f"{q}_minus_{q}_pred": diff, f"{q}_rel_perc_error": rel}
+    return {k: np.nan_to_num(v).astype(np.float32) for k, v in f.items()}
+
+
+def clim_from(values, symmetric, lo=0.5, hi=99.5):
+    v = np.concatenate([x[np.isfinite(x)] for x in values])
+    if symmetric:
+        m = float(np.percentile(np.abs(v), hi))
+        return -m, m
+    a, b = np.percentile(v, [lo, hi])
+    return float(a), float(b)
+
+
+def colorize(values, vmin, vmax, cmap):
+    import matplotlib
+
+    t = np.clip((values - vmin) / max(vmax - vmin, 1e-12), 0.0, 1.0)
+    return matplotlib.colormaps[cmap](t)[:, :3].astype(np.float32)
+
+
+# --------------------------------------------------------------------------
+# Geometry helpers
+# --------------------------------------------------------------------------
+def surface_triangles(tris, mask):
+    """Triangles whose 3 vertices are all in `mask`, with points re-indexed."""
+    t = tris[mask[tris].all(axis=1)]
+    used, inv = np.unique(t.ravel(), return_inverse=True)
+    return used, inv.reshape(-1, 3).astype(np.int32)
+
+
+def surface_area(pts, tris, chunk=2_000_000):
+    total = 0.0
+    for i in range(0, len(tris), chunk):
+        t = tris[i:i + chunk]
+        a = pts[t[:, 1]] - pts[t[:, 0]]
+        b = pts[t[:, 2]] - pts[t[:, 0]]
+        total += 0.5 * float(np.linalg.norm(np.cross(a, b), axis=1).sum())
+    return total
+
+
+def cluster_decimate(pts, tris, vals, h):
+    """Vertex-clustering thinning: points in the same h-sized cell are merged
+    (mean position / mean value); degenerate and duplicate triangles are dropped."""
+    mn = pts.min(0)
+    ijk = np.floor((pts - mn) / h).astype(np.int64)
+    dims = ijk.max(0) + 1
+    key = (ijk[:, 0] * dims[1] + ijk[:, 1]) * dims[2] + ijk[:, 2]
+    _, inv = np.unique(key, return_inverse=True)
+    n = int(inv.max()) + 1
+    cnt = np.bincount(inv, minlength=n).astype(np.float64)
+    new_pts = np.stack([np.bincount(inv, weights=pts[:, k], minlength=n) / cnt
+                        for k in range(3)], axis=1).astype(np.float32)
+    new_vals = {k: (np.bincount(inv, weights=v, minlength=n) / cnt).astype(np.float32)
+                for k, v in vals.items()}
+    t = inv[tris]
+    t = t[(t[:, 0] != t[:, 1]) & (t[:, 1] != t[:, 2]) & (t[:, 0] != t[:, 2])]
+    if n < 2_000_000:  # drop duplicate triangles (hash fits in int64)
+        s = np.sort(t, axis=1).astype(np.int64)
+        _, first = np.unique((s[:, 0] * n + s[:, 1]) * n + s[:, 2], return_index=True)
+        t = t[np.sort(first)]
+    return new_pts, t.astype(np.int32), new_vals
+
+
+def sector_span(points, axis):
+    """Angular extent (deg) of points around the shaft axis + radius range."""
+    a, b = {"x": (1, 2), "y": (2, 0), "z": (0, 1)}[axis]
+    ang = np.arctan2(points[:, b], points[:, a])
+    center = np.angle(np.mean(np.exp(1j * ang)))
+    d = np.angle(np.exp(1j * (ang - center)))
+    r = np.hypot(points[:, a], points[:, b])
+    return float(np.degrees(d.max() - d.min())), float(r.min()), float(r.max())
+
+
+# --------------------------------------------------------------------------
+# One file -> decimated parts (pure numpy)
+# --------------------------------------------------------------------------
+def process_file(path, args, reader=read_vtp):
+    print(f"Reading {path} ...")
+    pts, tris, data = reader(path)
+    print(f"  {len(pts):,} points, " + (f"{len(tris):,} triangles" if tris is not None else "no triangles"))
+
+    surfaces = [s.strip() for s in args.surfaces.split(",") if s.strip()]
+    for s in surfaces:
+        if s not in data:
+            raise KeyError(f"mask '{s}' not in {path}. Available: {sorted(data)}")
+    points_mode = tris is None or args.mode == "points"
+    if tris is None and args.mode == "mesh":
+        raise ValueError(f"{path}: --mode mesh needs triangles, but the file has none")
+
+    want_q = QUANTITIES if args.store_fields else [args.show]
+    fields = {}
+    for q in want_q:
+        fields.update(quantity_fields(data, q))
+    key = field_key(args.show, args.source)
+
+    masks = {s: data[s] > 0.5 for s in surfaces}
+    union = np.zeros(len(pts), dtype=bool)
+    for m in masks.values():
+        union |= m
+    meta = {k: float(np.asarray(data[k]).ravel()[0])
+            for k in ("mu_op", "phi_op", "mu_des", "phi_des") if k in data}
+
+    # color-limit values from the full-resolution selected points
+    if args.source in ("truth", "pred"):
+        clim_vals = [fields[field_key(args.show, "truth")][union][::3],
+                     fields[field_key(args.show, "pred")][union][::3]]
+    else:
+        clim_vals = [fields[key][union][::3]]
+
+    parts = []
+    if points_mode:
+        rng = np.random.default_rng(0)
+        n_sel = int(union.sum())
+        frac = min(1.0, args.target_points / max(n_sel, 1)) if args.target_points else 1.0
+        keeps = []
+        for s in surfaces:
+            idx = np.flatnonzero(masks[s])
+            if frac < 1.0:
+                idx = np.sort(rng.choice(idx, size=max(1, int(len(idx) * frac)), replace=False))
+            keeps.append((s, idx))
+        n_keep = sum(len(i) for _, i in keeps)
+        if "area" in data:
+            total_area = float(data["area"][union].sum())
+        else:
+            total_area = float(np.sum(np.ptp(pts[union], axis=0) ** 2))
+        width = float(args.width_scale * np.sqrt(total_area / max(n_keep, 1)))
+        for s, idx in keeps:
+            parts.append({"name": s, "pts": pts[idx], "tris": None, "width": width,
+                          "fields": {k: a[idx] for k, a in fields.items()}})
+        print(f"  point cloud, surfaces {surfaces}: {n_sel:,} -> {n_keep:,} points, point size {width:.4g}")
+    else:
+        raw = [(s,) + surface_triangles(tris, masks[s]) for s in surfaces]
+        n_tri = sum(len(t) for _, _, t in raw)
+        h = None
+        if args.target_tris and n_tri > args.target_tris:
+            area = sum(surface_area(pts[u], t) for _, u, t in raw)
+            h = float(np.sqrt(2.0 * area / args.target_tris))
+        for s, used, t in raw:
+            p = pts[used]
+            v = {k: arr[used] for k, arr in fields.items()}
+            if h is not None:
+                p, t, v = cluster_decimate(p, t, v, h)
+            parts.append({"name": s, "pts": p, "tris": t, "fields": v})
+        n_out = sum(len(p["tris"]) for p in parts)
+        print(f"  surfaces {surfaces}: {n_tri:,} -> {n_out:,} triangles")
+    sample = pts[union][::4]
+    del pts, tris, data
+    return {"parts": parts, "meta": meta, "clim_vals": clim_vals, "sample": sample, "key": key}
+
+
+# --------------------------------------------------------------------------
+# USD writing
+# --------------------------------------------------------------------------
+def make_material(stage, path, flat):
+    from pxr import Gf, Sdf, UsdShade
+
+    mat = UsdShade.Material.Define(stage, path)
+    surf = UsdShade.Shader.Define(stage, path + "/Surface")
+    surf.CreateIdAttr("UsdPreviewSurface")
+    rd = UsdShade.Shader.Define(stage, path + "/ColorReader")
+    rd.CreateIdAttr("UsdPrimvarReader_float3")
+    rd.CreateInput("varname", Sdf.ValueTypeNames.String).Set("displayColor")
+    rd.CreateInput("fallback", Sdf.ValueTypeNames.Float3).Set(Gf.Vec3f(0.5, 0.5, 0.5))
+    color_out = rd.CreateOutput("result", Sdf.ValueTypeNames.Float3)
+    surf.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.8)
+    if flat:  # unlit look, like the figure: color comes out as emission
+        surf.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0, 0, 0))
+        surf.CreateInput("emissiveColor", Sdf.ValueTypeNames.Color3f).ConnectToSource(color_out)
+    else:
+        surf.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).ConnectToSource(color_out)
+    surf.CreateOutput("surface", Sdf.ValueTypeNames.Token)
+    mat.CreateSurfaceOutput().ConnectToSource(surf.ConnectableAPI(), "surface")
+    return mat
+
+
+def add_camera(stage, path, eye, target, up, ortho_width=None):
+    from pxr import Gf, UsdGeom
+
+    cam = UsdGeom.Camera.Define(stage, path)
+    if ortho_width:
+        cam.CreateProjectionAttr(UsdGeom.Tokens.orthographic)
+        # USD orthographic apertures are in tenths of a scene unit
+        cam.CreateHorizontalApertureAttr(float(ortho_width) * 10.0)
+        cam.CreateVerticalApertureAttr(float(ortho_width) * 10.0)
+    cam.CreateClippingRangeAttr(Gf.Vec2f(0.01, 1000.0))
+    view = Gf.Matrix4d().SetLookAt(Gf.Vec3d(*map(float, eye)), Gf.Vec3d(*map(float, target)),
+                                   Gf.Vec3d(*map(float, up)))
+    UsdGeom.Xformable(cam).AddTransformOp().Set(view.GetInverse())
+
+
+def write_wheel(out, infos, args, clim, cmap):
+    from pxr import Gf, Sdf, Usd, UsdGeom, UsdShade, Vt
+
+    stage = Usd.Stage.CreateNew(out)
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    root = UsdGeom.Xform.Define(stage, "/Wheel")
+    stage.SetDefaultPrim(root.GetPrim())
+    for k, v in infos[0]["meta"].items():
+        root.GetPrim().CreateAttribute(k, Sdf.ValueTypeNames.Double).Set(v)
+    root.GetPrim().CreateAttribute("shown", Sdf.ValueTypeNames.String).Set(infos[0]["key"])
+    root.GetPrim().CreateAttribute("clim", Sdf.ValueTypeNames.Float2).Set(Gf.Vec2f(*clim))
+    root.GetPrim().CreateAttribute("sectors", Sdf.ValueTypeNames.Int).Set(args.sectors)
+
+    mat = make_material(stage, "/Wheel/Looks/FieldMat", flat=not args.lit)
+    UsdGeom.Scope.Define(stage, "/Wheel/Prototypes")
+    rot_op = {"x": "AddRotateXOp", "y": "AddRotateYOp", "z": "AddRotateZOp"}[args.axis]
+    key = infos[0]["key"]
+
+    all_pts = []
+    for i, info in enumerate(infos, 1):
+        proto = UsdGeom.Xform.Define(stage, f"/Wheel/Prototypes/Imp{i}")
+        UsdGeom.Imageable(proto).CreateVisibilityAttr().Set(UsdGeom.Tokens.invisible)
+        UsdShade.MaterialBindingAPI.Apply(proto.GetPrim()).Bind(mat)
+        for part in info["parts"]:
+            p, t = part["pts"], part["tris"]
+            all_pts.append(p)
+            if t is None:      # point cloud: dense, sized points that read as a surface
+                m = UsdGeom.Points.Define(stage, f"/Wheel/Prototypes/Imp{i}/{part['name']}")
+                m.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(p, dtype=np.float32)))
+                m.CreateWidthsAttr(Vt.FloatArray.FromNumpy(np.full(len(p), part["width"], dtype=np.float32)))
+            else:
+                m = UsdGeom.Mesh.Define(stage, f"/Wheel/Prototypes/Imp{i}/{part['name']}")
+                m.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(p, dtype=np.float32)))
+                m.CreateFaceVertexCountsAttr(Vt.IntArray.FromNumpy(np.full(len(t), 3, dtype=np.int32)))
+                m.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(np.ascontiguousarray(t.ravel())))
+                m.CreateSubdivisionSchemeAttr("none")
+                m.CreateDoubleSidedAttr(True)
+            m.CreateExtentAttr(Vt.Vec3fArray([Gf.Vec3f(*map(float, p.min(0))),
+                                              Gf.Vec3f(*map(float, p.max(0)))]))
+            colors = colorize(part["fields"][key], clim[0], clim[1], cmap)
+            m.CreateDisplayColorPrimvar(UsdGeom.Tokens.vertex).Set(
+                Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(colors)))
+            if args.store_fields:
+                api = UsdGeom.PrimvarsAPI(m)
+                for name, arr in part["fields"].items():
+                    pv = api.CreatePrimvar(name, Sdf.ValueTypeNames.FloatArray, UsdGeom.Tokens.vertex)
+                    pv.Set(Vt.FloatArray.FromNumpy(np.ascontiguousarray(arr, dtype=np.float32)))
+
+        UsdGeom.Xform.Define(stage, f"/Wheel/Imp{i}")
+        for k in range(args.sectors):
+            sec = UsdGeom.Xform.Define(stage, f"/Wheel/Imp{i}/Sector_{k:02d}")
+            getattr(sec, rot_op)().Set(k * 360.0 / args.sectors)
+            UsdGeom.Imageable(sec).CreateVisibilityAttr().Set(UsdGeom.Tokens.inherited)
+            prim = sec.GetPrim()
+            prim.GetReferences().AddInternalReference(proto.GetPath())
+            prim.SetInstanceable(True)
+
+    # cameras: axial (orthographic, like the figure) and oblique
+    cloud = np.concatenate(all_pts)
+    ai = {"x": 0, "y": 1, "z": 2}[args.axis]
+    p1, p2 = (ai + 1) % 3, (ai + 2) % 3
+    c = np.zeros(3)
+    c[ai] = 0.5 * float(cloud[:, ai].min() + cloud[:, ai].max())
+    R = float(np.hypot(cloud[:, p1], cloud[:, p2]).max())
+    e = np.eye(3)
+    UsdGeom.Scope.Define(stage, "/Wheel/Cameras")
+    add_camera(stage, "/Wheel/Cameras/AxialCam", c + 3.0 * R * e[ai], c, e[p2], ortho_width=2.12 * R)
+    add_camera(stage, "/Wheel/Cameras/ObliqueCam",
+               c + R * (2.0 * e[ai] - 1.6 * e[p1] + 1.2 * e[p2]), c, e[p2])
+    stage.GetRootLayer().Save()
+
+
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
+def main(argv=None, reader=read_vtp):
+    ap = argparse.ArgumentParser(description="Full 360 impeller wheel in USD from the passage .vtp files")
+    ap.add_argument("vtp", nargs="+", help="impeller 01 and impeller 02 .vtp (1 or 2 files)")
+    ap.add_argument("-o", "--out", help="output .usdc/.usda")
+    ap.add_argument("--surfaces", default="blade,hub,shroud",
+                    help="masks to keep (blade,hub,shroud,inlet,outlet,periodic)")
+    ap.add_argument("--show", default="p", choices=QUANTITIES)
+    ap.add_argument("--source", default="pred", choices=SOURCES,
+                    help="truth (CFD), pred (surrogate), diff (truth-pred), relerr (%%)")
+    ap.add_argument("--clim", nargs=2, type=float, metavar=("MIN", "MAX"),
+                    help="fixed color limits (use the same ones across runs to compare them)")
+    ap.add_argument("--sectors", type=int, default=13)
+    ap.add_argument("--axis", default="x", choices=["x", "y", "z"], help="shaft axis (team script: x)")
+    ap.add_argument("--mode", default="auto", choices=["auto", "mesh", "points"],
+                    help="auto = mesh if the file has triangles/edges, else point cloud")
+    ap.add_argument("--target-tris", type=int, default=1_500_000,
+                    help="mesh mode: approx. triangles per impeller file after thinning; 0 = keep all")
+    ap.add_argument("--target-points", type=int, default=500_000,
+                    help="point mode: points kept per impeller file; 0 = keep all")
+    ap.add_argument("--width-scale", type=float, default=1.3,
+                    help="point mode: point size relative to point spacing (bigger = more solid)")
+    ap.add_argument("--lit", action="store_true", help="lit surface instead of flat unlit colors")
+    ap.add_argument("--store-fields", action="store_true",
+                    help="also store p/T/speed truth, pred, diff, relerr as primvars (bigger file)")
+    args = ap.parse_args(argv)
+    if len(args.vtp) > 2:
+        ap.error("give at most two .vtp files (impeller 01 and 02)")
+
+    out = args.out or f"wheel_{args.show}_{args.source}.usdc"
+    infos = [process_file(p, args, reader) for p in args.vtp]
+
+    # angular check: both passages together should span ~360/13 = 27.69 deg
+    sample = np.concatenate([i["sample"] for i in infos])
+    span, rmin, rmax = sector_span(sample, args.axis)
+    print(f"Angular span of the file(s) around the {args.axis}-axis: {span:.2f} deg "
+          f"(expected ~{360 / args.sectors:.2f}); radius {rmin:.3f} .. {rmax:.3f}")
+
+    symmetric = args.source in ("diff", "relerr")
+    cmap = "coolwarm" if symmetric else "turbo"
+    clim = tuple(args.clim) if args.clim else clim_from(
+        [v for i in infos for v in i["clim_vals"]], symmetric)
+    print(f"Coloring by {infos[0]['key']} with {cmap}, limits {clim[0]:.4g} .. {clim[1]:.4g}")
+
+    write_wheel(out, infos, args, clim, cmap)
+    print(f"Wrote {out}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
+
+
+
+#!/usr/bin/env python3
+"""
+vtp_to_usd_wheel.py - Build the FULL 360-degree impeller wheel in USD from the two
+passage files (impeller 01 + impeller 02), colored by a CFD / surrogate field.
+
+Follows the team's 360_impeller.py conventions:
+  * shaft axis = x, each passage repeated 13 times, 360/13 = 27.6923 deg apart
+  * diff   = truth - pred                    ("p_minus_p_pred")
+  * relerr = 100 * (truth - pred) / truth    ("p_rel_perc_error", in %)
+  * speed  = sqrt(u^2 + v^2 + w^2)
+  * colour limits = 0.5 / 99.5 percentiles, shared by truth and pred, and by BOTH impellers
+  * turbo colormap for fields, a symmetric diverging map for diff / relerr
 
 What it writes
   /Wheel
