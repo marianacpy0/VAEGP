@@ -1,0 +1,36 @@
+"""What is really inside a .vtp?  Usage:  python inspect_vtp_mesh.py flow_001.vtp
+Prints the cell types, every data array, and whether the point ORDER is a CFD grid."""
+import sys
+import numpy as np
+import pyvista as pv
+
+m = pv.read(sys.argv[1])
+print(f"type {type(m).__name__}: {m.n_points:,} points, {m.n_cells:,} cells")
+for nm in ("verts", "lines", "faces", "strips"):
+    a = np.asarray(getattr(m, nm, []))
+    if a.size:
+        print(f"  {nm:6s}: array size {a.size:,}; first cell sizes {a[:1]}")
+try:
+    ct, n = np.unique(np.asarray(m.celltype), return_counts=True)
+    print("  cell types (VTK id: count):", dict(zip(ct.tolist(), n.tolist())), "  1=vertex 3=line 4=polyline 5=triangle 6=strip 9=quad")
+except Exception as e:
+    print("  cell types: n/a", e)
+for where in ("point_data", "cell_data", "field_data"):
+    d = getattr(m, where)
+    print(f"{where}:")
+    for k in d.keys():
+        a = np.asarray(d[k])
+        print(f"  {k:28s} shape {str(a.shape):16s} {a.dtype}  min {np.nanmin(a) if a.size else '-':.4g}  max {np.nanmax(a) if a.size else '-':.4g}")
+
+from scipy.spatial import cKDTree
+P = np.asarray(m.points, dtype=np.float64)
+for s in ("blade", "hub", "shroud"):
+    if s not in m.point_data:
+        continue
+    ii = np.flatnonzero(np.asarray(m.point_data[s]) > 0.5)
+    sub = np.random.default_rng(0).choice(len(ii), size=min(len(ii), 50000), replace=False)
+    _, nb = cKDTree(P[ii]).query(P[ii][sub], k=13, workers=-1)
+    dl = np.abs(nb[:, 1:] - sub[:, None])
+    top = np.bincount(dl[(dl > 1) & (dl < 60000)]).argsort()[::-1][:6]
+    print(f"{s}: {len(ii):,} pts; neighbour is next in file for {np.mean((dl == 1).any(1)):.0%} of points "
+          f"(>60% = file order is a grid); common index jumps {top.tolist()}")
