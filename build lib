@@ -168,6 +168,219 @@ def main(argv=None, reader=W.read_vtp):
         t0 = time.time()
         print(f"\n=== geometry {key}: mesh from speed {base[0]} run m{base[1]}")
         wargv = [cases[base][1], cases[base][2], "-o", usd_abs, "--overwrite",
+                 "--surfaces", args.surfaces, "--cmap", "viridis", "--no-instance"] + ([] if args.lit else ["--flat"])
+        _, infos = W.main(wargv, reader=reader)
+        parts_per_imp = {}
+        for imp, info in zip((1, 2), infos):
+            parts_per_imp[imp] = [{"name": p["name"], "pts": p["pts"], "src_idx": p.get("src_idx"),
+                                   "n_file_points": info.get("n_file_points", -1)} for p in info["parts"]]
+        store, case_list = {}, []
+        for speed, run in sel:
+            cid = f"S{speed}_m{run}"
+            print(f"  case {cid} ...", end=" ", flush=True)
+            vals, meta, clim = case_fields(cases[(speed, run)], parts_per_imp, reader)
+            store.update({f"{cid}/{k}": v for k, v in vals.items()})
+            case_list.append({"id": cid, "speed": speed, "run": run, "meta": meta, "clim": clim})
+            print("ok")
+        npz_rel = os.path.join("geoms", f"{key}_fields.npz")
+        np.savez_compressed(os.path.join(args.out, npz_rel), **store)
+        index["geometries"].append({
+            "key": key, "prim": f"G_{key}", "mu_des_tag": mu, "phi_des_tag": phi,
+            "label": f"Mu {int(mu) / 100:.2f}  Phi {int(phi) / 10000:.4f}",
+            "usd": usd_rel, "fields": npz_rel,
+            "parts": {f"imp{i}": [p["name"] for p in parts_per_imp[i]] for i in (1, 2)},
+            "cases": case_list})
+        print(f"  geometry {key} done in {time.time() - t0:.0f}s")
+
+    if not index["geometries"]:
+        sys.exit("Nothing matched the filters (check --geoms/--speeds/--runs against the list above).")
+    with open(os.path.join(args.out, "index.json"), "w") as f:
+        json.dump(index, f)
+    lib_path = write_library_usda(args.out, index["geometries"])
+    n = sum(len(g["cases"]) for g in index["geometries"])
+    print(f"\nLibrary: {len(index['geometries'])} geometries, {n} operating points")
+    print(f">>> In Isaac Sim open {os.path.abspath(lib_path)} and run surrogate_panel.py in the Script Editor")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
+"""
+Build a small "case library" for the slider panel in Isaac Sim.
+
+One USD wheel per GEOMETRY (the mesh never changes between operating points), plus the
+field values (p, T, speed; CFD and MGN) of every selected operating point in a .npz,
+plus index.json (what exists, color limits, color maps). Changing the operating point in
+the panel only swaps colors, so it is instant.
+
+File names it understands:
+  Mu_050__Phi_0653_Mu_050__Mu_Mud_080__RUN_m140__flow_001.vtp
+  geometry = Mu_050 / Phi_0653   speed line = Mu_Mud_080   flow point = m140   impeller = 001/002
+
+Example (a few cases, which is all the video needs):
+  python build_library.py  "C:\\...\\imp1_folder"  "C:\\...\\imp2_folder"  -o library ^
+      --geoms 030_0444,050_0653  --speeds 100  --runs 080,100,140
+
+Then in Isaac Sim: open library\\library.usda, and run surrogate_panel.py in the Script Editor.
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import sys
+import time
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import vtp_to_usd_wheel as W  # noqa: E402
+
+NAME = re.compile(r"Mu_(\d+)__Phi_(\d+)_Mu_\d+__Mu_Mud_(\d+)__RUN_m(\d+)__flow_00([12])\.vtp$", re.I)
+BOUNDARIES = ("blade", "hub", "shroud", "periodic", "inlet", "outlet")
+CMAPS = ("viridis", "turbo", "RdYlGn_r", "coolwarm", "RdBu_r")
+
+
+def scan(folders):
+    """-> {(mu, phi): {(speed, run): {1: path, 2: path}}}"""
+    lib = {}
+    for folder in folders:
+        for path in glob.glob(os.path.join(folder, "**", "*.vtp"), recursive=True):
+            m = NAME.search(os.path.basename(path))
+            if not m:
+                continue
+            mu, phi, speed, run, imp = m.groups()
+            lib.setdefault((mu, phi), {}).setdefault((speed, run), {})[int(imp)] = path
+    return lib
+
+
+def wanted(value, flt):
+    return flt is None or value in flt
+
+
+def case_fields(paths, parts_per_imp, reader):
+    """Read one operating point (both impellers) -> surface values + color limits like the team's script."""
+    out, meta = {}, {}
+    pool = {q: {"truth": [], "pred": [], "diff": [], "relerr": []} for q in W.QUANTITIES}
+    for imp in (1, 2):
+        pts, _, data = reader(paths[imp])
+        if not meta:
+            meta = {k: float(np.asarray(data[k]).ravel()[0])
+                    for k in ("mu_op", "phi_op", "mu_des", "phi_des") if k in data}
+        bnd = np.zeros(len(pts), dtype=bool)
+        for b in BOUNDARIES:
+            if b in data:
+                bnd |= np.asarray(data[b]) > 0.5
+        qf = {}
+        for q in W.QUANTITIES:
+            f = W.quantity_fields(data, q)
+            qf[q] = f
+            pool[q]["truth"].append(f[q][bnd][::4])
+            pool[q]["pred"].append(f[q + "_pred"][bnd][::4])
+            pool[q]["diff"].append(f[f"{q}_minus_{q}_pred"][bnd][::4])
+            pool[q]["relerr"].append(f[f"{q}_rel_perc_error"][bnd][::4])
+        tree = None
+        for part in parts_per_imp[imp]:
+            src = part.get("src_idx")
+            if src is None or len(pts) != part["n_file_points"]:
+                if tree is None:                      # different mesh -> map by nearest point
+                    from scipy.spatial import cKDTree
+                    tree = cKDTree(pts)
+                src = tree.query(part["pts"], k=1, workers=-1)[1]
+            for q in W.QUANTITIES:
+                out[f"imp{imp}/{part['name']}/{q}/truth"] = qf[q][q][src].astype(np.float32)
+                out[f"imp{imp}/{part['name']}/{q}/pred"] = qf[q][q + "_pred"][src].astype(np.float32)
+        del pts, data
+    clim = {}
+    for q in W.QUANTITIES:
+        tp = np.concatenate(pool[q]["truth"] + pool[q]["pred"])
+        tp = tp[np.isfinite(tp)]
+        clim[q] = {"value": [float(np.percentile(tp, 0.5)), float(np.percentile(tp, 99.5))]}
+        for s in ("diff", "relerr"):
+            v = np.abs(np.concatenate(pool[q][s]))
+            v = v[np.isfinite(v)]
+            lim = float(np.percentile(v, 99.5)) if len(v) else 1.0
+            clim[q][s] = [-lim, lim]
+    return out, meta, clim
+
+
+def luts():
+    import matplotlib
+    res = {}
+    for name in CMAPS:
+        c = matplotlib.colormaps[name](np.linspace(0, 1, 256))[:, :3]
+        lin = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+        res[name] = {"linear": np.round(lin, 5).tolist(), "srgb": np.round(c, 4).tolist()}
+    return res
+
+
+def write_library_usda(out_dir, geoms):
+    from pxr import Sdf, Usd, UsdGeom
+    path = os.path.join(out_dir, "library.usda")
+    if os.path.exists(path):
+        os.remove(path)
+    stage = Usd.Stage.CreateNew(path)
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    root = UsdGeom.Xform.Define(stage, "/Library")
+    stage.SetDefaultPrim(root.GetPrim())
+    for i, g in enumerate(geoms):
+        prim = stage.DefinePrim(f"/Library/{g['prim']}", "Xform")
+        prim.GetReferences().AddReference("./" + g["usd"].replace(os.sep, "/"))
+        UsdGeom.Imageable(prim).CreateVisibilityAttr(
+            UsdGeom.Tokens.inherited if i == 0 else UsdGeom.Tokens.invisible)
+    stage.GetRootLayer().Save()
+    return path
+
+
+def main(argv=None, reader=W.read_vtp):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("folders", nargs="+", help="folder(s) with the flow_001 and flow_002 .vtp files")
+    ap.add_argument("-o", "--out", default="library")
+    ap.add_argument("--geoms", help="e.g. 030_0444,050_0653  (Mu_Phi of the geometries to keep)")
+    ap.add_argument("--speeds", help="e.g. 080,100  (Mu_Mud values to keep)")
+    ap.add_argument("--runs", help="e.g. 080,100,140  (RUN_m values to keep)")
+    ap.add_argument("--surfaces", default="blade,hub")
+    ap.add_argument("--lit", action="store_true", help="shaded look with lights instead of flat colors")
+    ap.add_argument("--list", action="store_true", help="only list what was found, build nothing")
+    args = ap.parse_args(argv)
+
+    lib = scan(args.folders)
+    if not lib:
+        sys.exit("No .vtp files with the expected names were found.")
+    split = lambda s: None if not s else {x.strip() for x in s.split(",") if x.strip()}
+    fg, fs, fr = split(args.geoms), split(args.speeds), split(args.runs)
+
+    print("Found:")
+    for (mu, phi), cases in sorted(lib.items()):
+        for speed in sorted({s for s, _ in cases}):
+            runs = sorted(r for s, r in cases if s == speed)
+            print(f"  geometry {mu}_{phi}   speed {speed}   runs {', '.join(runs)}")
+    if args.list:
+        return
+
+    os.makedirs(os.path.join(args.out, "geoms"), exist_ok=True)
+    index = {"geometries": [], "quantities": W.QUANTITIES, "luts": luts()}
+    for (mu, phi), cases in sorted(lib.items()):
+        if not wanted(f"{mu}_{phi}", fg):
+            continue
+        sel = sorted(k for k, v in cases.items()
+                     if wanted(k[0], fs) and wanted(k[1], fr) and 1 in v and 2 in v)
+        if not sel:
+            continue
+        key = f"Mu{mu}_Phi{phi}"
+        # mesh from the case closest to design (speed 100, run 100)
+        base = min(sel, key=lambda k: abs(int(k[0]) - 100) + abs(int(k[1]) - 100))
+        usd_rel = os.path.join("geoms", f"{key}.usdc")
+        usd_abs = os.path.join(args.out, usd_rel)
+        t0 = time.time()
+        print(f"\n=== geometry {key}: mesh from speed {base[0]} run m{base[1]}")
+        wargv = [cases[base][1], cases[base][2], "-o", usd_abs, "--overwrite",
                  "--surfaces", args.surfaces, "--cmap", "viridis"] + ([] if args.lit else ["--flat"])
         _, infos = W.main(wargv, reader=reader)
         parts_per_imp = {}
