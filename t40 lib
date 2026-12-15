@@ -1,0 +1,170 @@
+"""
+Case library for the T40m dataset (one passage per run, 15 blades, 24 deg, CFD values).
+
+  flow_<run>_01.vtk   (run number matches column 'nrun' of the database)
+  DB_2000_120.csv     (24 geometry parameters + OP1 performance + nrun)
+
+It picks a few runs that differ the most in two geometry parameters (shown only as
+"Geometry param 1" and "Geometry param 2", scaled 0..1 over the whole database, so no
+real values appear), builds one wheel per run and the panel data.
+
+  python build_library_t40.py t40_dataset --db t40_dataset\\DB_2000_120.csv -o library_t40
+  python build_library_t40.py t40_dataset --db t40_dataset\\DB_2000_120.csv --list
+
+Then in Isaac Sim: open library_t40\\library.usda and run surrogate_panel.py.
+"""
+import argparse
+import csv
+import glob
+import json
+import os
+import re
+import sys
+import time
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import build_library as B     # noqa: E402
+import vtp_to_usd_wheel as W  # noqa: E402
+
+NAME = re.compile(r"flow_(\d+)_01\.vt[ku]?p?$", re.I)
+PARAM_LABELS = ("Geometry param 1", "Geometry param 2")
+
+
+def read_db(path):
+    with open(path, newline="") as f:
+        rows = list(csv.DictReader(f))
+    cols = {k: np.array([float(r[k]) for r in rows]) for k in rows[0]}
+    return cols
+
+
+def scan(folder):
+    runs = {}
+    for p in glob.glob(os.path.join(folder, "**", "flow_*_01.vt*"), recursive=True):
+        m = NAME.search(os.path.basename(p))
+        if m:
+            runs[int(m.group(1))] = p
+    return runs
+
+
+def pick_spread(xy, n):
+    """Farthest-point picking: n runs that cover the (param1, param2) plane as widely as possible."""
+    n = min(n, len(xy))
+    chosen = [int(np.argmin(xy[:, 0] + xy[:, 1]))]          # start in one corner
+    d = np.linalg.norm(xy - xy[chosen[0]], axis=1)
+    while len(chosen) < n:
+        i = int(np.argmax(d))
+        chosen.append(i)
+        d = np.minimum(d, np.linalg.norm(xy - xy[i], axis=1))
+    return chosen
+
+
+def main(argv=None, reader=W.read_vtp):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("folder", help="folder with the flow_<run>_01.vtk files")
+    ap.add_argument("--db", required=True, help="database csv (with column nrun)")
+    ap.add_argument("-o", "--out", default="library_t40")
+    ap.add_argument("--params", default="beta2m,beta1m",
+                    help="the 2 database columns behind 'Geometry param 1' and '2' (default: blade exit and inlet angle)")
+    ap.add_argument("--n", type=int, default=4, help="how many runs to pick (default 4)")
+    ap.add_argument("--runs", help="pick these run numbers instead, e.g. 5,12,40")
+    ap.add_argument("--kpis", default="eta_OP1=Efficiency,pr_OP1=Pressure ratio",
+                    help="database columns shown in the panel's metrics box; '' for none")
+    ap.add_argument("--sectors", type=int, default=15)
+    ap.add_argument("--surfaces", default="blade,hub")
+    ap.add_argument("--lit", action="store_true")
+    ap.add_argument("--list", action="store_true", help="only show what is available and what would be picked")
+    args = ap.parse_args(argv)
+
+    base_reader, cache = reader, {}
+
+    def reader(path):                       # each big .vtk is read once, not three times
+        if path not in cache:
+            cache.clear()
+            cache[path] = base_reader(path)
+        return cache[path]
+
+    db = read_db(args.db)
+    pnames = [x.strip() for x in args.params.split(",")][:2]
+    for c in pnames + ["nrun"]:
+        if c not in db:
+            sys.exit(f"Column '{c}' is not in the database. Columns: {list(db)}")
+    files = scan(args.folder)
+    row_of = {int(r): i for i, r in enumerate(db["nrun"])}
+    avail = sorted(r for r in files if r in row_of)
+    if not avail:
+        sys.exit(f"No flow_<run>_01 files in {args.folder} match a run in the database.")
+
+    # parameters scaled 0..1 over the WHOLE database (real values never shown)
+    norm = {}
+    for c in pnames:
+        lo, hi = float(db[c].min()), float(db[c].max())
+        norm[c] = (db[c] - lo) / max(hi - lo, 1e-12)
+    xy = np.array([[norm[c][row_of[r]] for c in pnames] for r in avail])
+    if args.runs:
+        sel = [int(x) for x in args.runs.split(",")]
+        missing = [r for r in sel if r not in files]
+        if missing:
+            sys.exit(f"Runs not found as files: {missing}")
+    else:
+        sel = [avail[i] for i in pick_spread(xy, args.n)]
+
+    print(f"{len(avail)} runs available locally. Picked {len(sel)}:")
+    for k, r in enumerate(sel):
+        v = [norm[c][row_of[r]] for c in pnames]
+        print(f"  Geometry {chr(65 + k)} = run {r}:  {PARAM_LABELS[0]} {v[0]:.2f}   {PARAM_LABELS[1]} {v[1]:.2f}")
+    if args.list:
+        return
+
+    kpis = []
+    for item in [x for x in args.kpis.split(",") if x.strip()]:
+        col, _, label = item.partition("=")
+        if col.strip() in db:
+            kpis.append((col.strip(), (label or col).strip()))
+
+    os.makedirs(os.path.join(args.out, "geoms"), exist_ok=True)
+    quantities, has_pred = None, False
+    index = {"geometries": [], "luts": B.luts(), "param_names": list(PARAM_LABELS),
+             "kpi_names": [lbl for _, lbl in kpis]}
+    for k, run in enumerate(sel):
+        t0 = time.time()
+        key = f"Run{run:05d}"
+        print(f"\n=== Geometry {chr(65 + k)} (run {run})")
+        usd_rel = os.path.join("geoms", f"{key}.usdc")
+        wargv = [files[run], "-o", os.path.join(args.out, usd_rel), "--overwrite", "--surfaces", args.surfaces,
+                 "--sectors", str(args.sectors), "--cmap", "viridis", "--no-instance", "--source", "truth"]
+        if not args.lit:
+            wargv.append("--flat")
+        _, infos = W.main(wargv, reader=reader)
+        parts = {1: [{"name": p["name"], "pts": p["pts"], "src_idx": p.get("src_idx"),
+                      "n_file_points": infos[0].get("n_file_points", -1)} for p in infos[0]["parts"]]}
+        if quantities is None:      # what the files have: p, T, speed (+ Mach_rel if present)
+            _, _, d0 = reader(files[run])
+            quantities = [q for q in ("p", "T", "speed", "Mach_rel")
+                          if q in d0 or (q == "speed" and all(c in d0 for c in "uvw"))]
+            has_pred = all(q + "_pred" in d0 for q in quantities if q != "speed")
+            del d0
+        vals, meta, clim = B.case_fields({1: files[run]}, parts, reader, quantities)
+        npz_rel = os.path.join("geoms", f"{key}_fields.npz")
+        np.savez_compressed(os.path.join(args.out, npz_rel), **{f"OP1/{kk}": v for kk, v in vals.items()})
+        i = row_of[run]
+        index["geometries"].append({
+            "key": key, "prim": f"G_{key}", "label": f"Geometry {chr(65 + k)}",
+            "usd": usd_rel, "fields": npz_rel,
+            "params": [float(norm[c][i]) for c in pnames],
+            "kpi": [float(db[c][i]) for c, _ in kpis],
+            "parts": {"imp1": [p["name"] for p in parts[1]]},
+            "cases": [{"id": "OP1", "speed": "100", "run": "OP1", "meta": meta, "clim": clim}]})
+        print(f"  done in {time.time() - t0:.0f}s")
+
+    index["quantities"] = quantities
+    index["has_pred"] = has_pred
+    with open(os.path.join(args.out, "index.json"), "w") as f:
+        json.dump(index, f)
+    lib = B.write_library_usda(args.out, index["geometries"])
+    print(f"\n>>> In Isaac Sim open {os.path.abspath(lib)} and run surrogate_panel.py in the Script Editor")
+
+
+if __name__ == "__main__":
+    main()
