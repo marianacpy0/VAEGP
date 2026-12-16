@@ -52,6 +52,246 @@ def align_to_x(a):
     return np.eye(3) + sn * K + (1 - cth) * (K @ K)
 
 
+def sample_triangles(V, F, n, rng):
+    """n points spread evenly over the surface of triangles F (indices into V), by area."""
+    A = 0.5 * np.linalg.norm(np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]]), axis=1)
+    if A.sum() <= 0:
+        return np.zeros((0, 3))
+    k = rng.choice(len(F), size=n, p=A / A.sum())
+    u, v = rng.random(n), rng.random(n)
+    flip = u + v > 1
+    u[flip], v[flip] = 1 - u[flip], 1 - v[flip]
+    a, b, c = V[F[k, 0]], V[F[k, 1]], V[F[k, 2]]
+    return a + u[:, None] * (b - a) + v[:, None] * (c - a)
+
+
+def load_jt_points(path, n_samples=500_000):
+    """Points spread evenly over the visible surfaces of the converted .jt, in its own coordinates.
+    (Mesh corners alone are far too uneven: they bunch up where the surface curves.)"""
+    from pxr import Usd, UsdGeom
+    st = Usd.Stage.Open(path)
+    xc = UsdGeom.XformCache()
+    Vs, Fs, off = [], [], 0
+    for prim in Usd.PrimRange(st.GetPseudoRoot(), Usd.TraverseInstanceProxies()):
+        if not prim.IsA(UsdGeom.Mesh) or "Prototypes" in str(prim.GetPath()).split("/"):
+            continue
+        if UsdGeom.Imageable(prim).ComputeVisibility() == UsdGeom.Tokens.invisible:
+            continue
+        mesh = UsdGeom.Mesh(prim)
+        pts, cnt, idx = (mesh.GetPointsAttr().Get(), mesh.GetFaceVertexCountsAttr().Get(),
+                         mesh.GetFaceVertexIndicesAttr().Get())
+        if not pts or not cnt or not idx:
+            continue
+        M = np.array(xc.GetLocalToWorldTransform(prim), dtype=np.float64)   # row-vector convention
+        V = (np.c_[np.asarray(pts, dtype=np.float64), np.ones(len(pts))] @ M)[:, :3]
+        cnt, idx = np.asarray(cnt), np.asarray(idx)
+        start = np.concatenate([[0], np.cumsum(cnt)[:-1]])
+        tris = []                                     # polygons -> triangle fans
+        for kk in range(3, int(cnt.max()) + 1):
+            sel = start[cnt >= kk]
+            tris.append(np.c_[idx[sel], idx[sel + kk - 2], idx[sel + kk - 1]])
+        Vs.append(V)
+        Fs.append(np.concatenate(tris) + off)
+        off += len(V)
+    if not Vs:
+        sys.exit(f"No meshes found in {path}")
+    V, F = np.concatenate(Vs), np.concatenate(Fs)
+    print(f".jt mesh: {len(V):,} corners, {len(F):,} triangles -> {n_samples:,} evenly spread points")
+    return sample_triangles(V, F, n_samples, np.random.default_rng(0))
+
+
+def blade_points(Q, n_blades, nr=120, na=80, thresh=0.35):
+    """Points of Q (shaft along x) that sit where the surface repeats n_blades times around: the blades."""
+    a, r = Q[:, 0], np.hypot(Q[:, 1], Q[:, 2])
+    th = np.arctan2(Q[:, 2], Q[:, 1])
+    ia = np.clip(((a - a.min()) / max(np.ptp(a), 1e-12) * na).astype(int), 0, na - 1)
+    ir = np.clip((r / max(r.max(), 1e-12) * nr).astype(int), 0, nr - 1)
+    cell = ia * nr + ir
+    cnt = np.bincount(cell, minlength=na * nr)
+    z = np.exp(1j * n_blades * th)
+    s = np.abs(np.bincount(cell, weights=z.real, minlength=na * nr)
+               + 1j * np.bincount(cell, weights=z.imag, minlength=na * nr)) / np.maximum(cnt, 1)
+    good = (s > thresh) & (cnt >= 30)
+    return good[cell]
+
+
+def raster(x, r, x0, r0, h, shape):
+    g = np.zeros(shape, dtype=bool)
+    i = ((x - x0) / h).astype(int)
+    j = ((r - r0) / h).astype(int)
+    ok = (i >= 0) & (i < shape[0]) & (j >= 0) & (j < shape[1])
+    g[i[ok], j[ok]] = True
+    return g
+
+
+def fit(P_jt, cfd_blade, n_blades=15, verbose=True):
+    """P_jt: .jt points (own units/orientation). cfd_blade: CFD blade points (shaft = x).
+    Returns dict with axis, flip, center, s, t, clock_deg and match quality."""
+    from scipy import ndimage
+    from scipy.spatial import cKDTree
+
+    # shaft direction measured from the shape (works even if the CAD model is tilted):
+    # a round part spreads the same in the two radial directions and differently along the shaft
+    c = P_jt.mean(0)
+    w, V = np.linalg.eigh(np.cov((P_jt - c).T))
+    k_ax = int(np.argmax([abs(w[i] - np.mean(np.delete(w, i))) for i in range(3)]))
+    shaft = V[:, k_ax] / np.linalg.norm(V[:, k_ax])
+    axis = int(np.argmax(np.abs(shaft)))                      # nearest x/y/z axis, for reporting
+    tilt = float(np.degrees(np.arccos(min(1.0, abs(shaft[axis])))))
+    R0 = align_to_x(shaft)
+    xc, rc = cfd_blade[:, 0], np.hypot(cfd_blade[:, 1], cfd_blade[:, 2])
+    R2c = float(np.percentile(rc, 99.5))
+    h = R2c / 150.0
+    x0, r0 = xc.min() - 0.5 * R2c, 0.0
+    shape = (int((np.ptp(xc) + R2c) / h) + 1, int(1.2 * R2c / h) + 1)
+    Bc = ndimage.binary_closing(raster(xc, rc, x0, r0, h, shape), iterations=2)
+
+    best = None
+    for flip in (False, True):
+        R = (rot_xyz(0, 0, 180) @ R0) if flip else R0
+        Q = (P_jt - c) @ R.T
+        mask = blade_points(Q, n_blades)
+        if mask.sum() < 200:
+            continue
+        Qb = Q[mask]
+        aj, rj = Qb[:, 0], np.hypot(Qb[:, 1], Qb[:, 2])
+        s0 = R2c / float(np.percentile(rj, 99.5))
+        for s in s0 * np.linspace(0.85, 1.15, 31):
+            # axial shift: line up the blade outlines (best overlap over a range of shifts)
+            base = raster(aj * s, rj * s, x0 - 2 * R2c, r0, h, (shape[0] + int(4 * R2c / h), shape[1]))
+            base = ndimage.binary_closing(base, iterations=2)
+            corr = [(np.logical_and(base[k:k + shape[0]], Bc).sum(), k) for k in range(base.shape[0] - shape[0])]
+            inter, k = max(corr)
+            sub = base[k:k + shape[0]]
+            iou = inter / max(np.logical_or(sub, Bc).sum(), 1)
+            t = 2 * R2c - k * h             # .jt axial a*s maps to a*s + t in CFD x
+            if best is None or iou > best["iou"]:
+                best = {"axis": axis, "flip": flip, "center": c.tolist(), "s": float(s), "t": float(t),
+                        "iou": float(iou), "R": R, "mask": mask}
+    if best is None:
+        raise RuntimeError("Could not find 15-fold blades in the .jt (is it the full wheel?)")
+
+    # rotation about the shaft: line up the 15-blade pattern in the middle of the blades
+    R, s, t = best["R"], best["s"], best["t"]
+    Q = ((P_jt - c) @ R.T) * s
+    Q[:, 0] += t
+    Qb = Q[best["mask"]]
+    rm_lo, rm_hi = np.percentile(rc, [40, 60])
+    xm_lo, xm_hi = np.percentile(xc, [35, 65])
+    selc = (rc > rm_lo) & (rc < rm_hi) & (xc > xm_lo) & (xc < xm_hi)
+    rj = np.hypot(Qb[:, 1], Qb[:, 2])
+    selj = (rj > rm_lo) & (rj < rm_hi) & (Qb[:, 0] > xm_lo) & (Qb[:, 0] < xm_hi)
+    ph = lambda P_: np.angle(np.mean(np.exp(1j * n_blades * np.arctan2(P_[:, 2], P_[:, 1]))))
+    dphi = ph(cfd_blade[selc]) - ph(Qb[selj]) if selc.any() and selj.any() else 0.0
+    clock = float(np.degrees(np.angle(np.exp(1j * dphi)) / n_blades))
+
+    # quality: how many CFD blade points (all 15 blades) land on the metal
+    Rc = rot_xyz(clock, 0, 0)
+    Qf = Q @ Rc.T
+    allc = np.concatenate([cfd_blade @ rot_xyz(k * 360.0 / n_blades, 0, 0).T for k in range(n_blades)])
+    d, _ = cKDTree(Qf).query(allc[:: max(1, len(allc) // 200_000)], k=1, workers=-1)
+    on_metal = float(np.mean(d < 0.01 * R2c))
+    res = {k: v for k, v in best.items() if k not in ("R", "mask")}
+    res.update({"clock_deg": clock, "on_metal": on_metal, "R2_cfd": R2c,
+                "median_gap_over_R2": float(np.median(d) / R2c)})
+    res["matrix"] = R.tolist()
+    res["tilt_deg"] = tilt
+    if verbose:
+        print(f"shaft of the .jt: along {'xyz'[axis]}, tilted {tilt:.2f} deg from it (corrected)   flip: {best['flip']}")
+        print(f"scale {s:.6g} (jt units -> CFD units)   shift along shaft {t:.4f}   rotation {clock:.2f} deg")
+        print(f"match: blade-outline overlap {best['iou']:.2f}   CFD blade points on the metal "
+              f"{100 * on_metal:.0f}%   median gap {100 * res['median_gap_over_R2']:.2f}% of exit radius")
+    return res
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("jt_usd")
+    ap.add_argument("flow", help="flow_<run>_01.vtk or .vtp of the matching geometry")
+    ap.add_argument("--blades", type=int, default=15)
+    ap.add_argument("--scale", type=float, default=20.0, help="same --scale the wheel was built with (default 20)")
+    args = ap.parse_args(argv)
+
+    import vtp_to_usd_wheel as W
+    pts, _, data = W.read_vtp(args.flow)
+    blade = pts[np.asarray(data["blade"]) > 0.5].astype(np.float64)
+    P = load_jt_points(args.jt_usd)
+    print(f".jt: {len(P):,} points   flow blade: {len(blade):,} points")
+    res = fit(P, blade, args.blades)
+    out = {"axis": res["axis"], "flip": res["flip"], "center": res["center"],
+           "matrix": res["matrix"], "tilt_deg": res["tilt_deg"],
+           "scale": res["s"] * args.scale, "translate_x": res["t"] * args.scale,
+           "clock_deg": res["clock_deg"], "overlap": res["iou"], "on_metal": res["on_metal"],
+           "flow_file": os.path.basename(args.flow)}
+    path = os.path.splitext(args.jt_usd)[0] + "_fit.json"
+    with open(path, "w") as f:
+        json.dump(out, f, indent=1)
+    print(f"\nWrote {path}  -> jt_overlay_panel.py uses it automatically")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
+"""
+Put the metal impeller (.jt -> USD) and the CFD flow in the SAME coordinates, by measuring them.
+
+  python fit_impeller.py T40_rev00_hoops.usd t40_pred\\flow_00005_01.vtp
+  (use the flow file of the geometry that matches the .jt; run 00001 = baseline if available)
+
+How: the impeller is rotationally symmetric, so both are compared in (axial position, radius).
+Blades are found in the .jt where the surface repeats 15 times around the shaft (hub and cover
+do not). The .jt blades are then fitted onto the CFD blades: scale (exit radius, then best
+overlap of the blade outline), position along the shaft, front/back, and the rotation that lines
+up the 15 blades. Writes <jt>_fit.json, which jt_overlay_panel.py loads automatically.
+
+The "match" numbers at the end say how well the two geometries agree:
+  overlap  > 0.7  and  on-metal > 70 %  -> same geometry, good fit
+  much lower                            -> the .jt and this flow file are different designs
+"""
+import argparse
+import json
+import os
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+ORIENT = {0: (0.0, 0.0, 0.0), 1: (0.0, 0.0, -90.0), 2: (0.0, 90.0, 0.0)}           # shaft -> +x
+ORIENT_FLIP = {0: (0.0, 0.0, 180.0), 1: (0.0, 0.0, 90.0), 2: (180.0, 90.0, 0.0)}   # shaft -> -x
+
+
+def rot_xyz(rx, ry, rz):
+    """Same rotation as USD rotateXYZ (X first, then Y, then Z), for column vectors."""
+    a, b, c = np.radians([rx, ry, rz])
+    X = np.array([[1, 0, 0], [0, np.cos(a), -np.sin(a)], [0, np.sin(a), np.cos(a)]])
+    Y = np.array([[np.cos(b), 0, np.sin(b)], [0, 1, 0], [-np.sin(b), 0, np.cos(b)]])
+    Z = np.array([[np.cos(c), -np.sin(c), 0], [np.sin(c), np.cos(c), 0], [0, 0, 1]])
+    return Z @ Y @ X
+
+
+def align_to_x(a):
+    """Rotation matrix (column vectors) that turns direction a onto +x."""
+    a = np.asarray(a, dtype=np.float64) / np.linalg.norm(a)
+    e = np.array([1.0, 0.0, 0.0])
+    cth = float(np.dot(a, e))
+    if cth > 1 - 1e-12:
+        return np.eye(3)
+    if cth < -1 + 1e-12:
+        return rot_xyz(0, 0, 180)
+    k = np.cross(a, e)
+    sn = np.linalg.norm(k)
+    k /= sn
+    K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+    return np.eye(3) + sn * K + (1 - cth) * (K @ K)
+
+
 def load_jt_points(path, max_pts=600_000):
     """All visible mesh points of the converted .jt, in its own coordinates (skips HOOPS 'Prototypes')."""
     from pxr import Usd, UsdGeom
