@@ -23,6 +23,496 @@ from pxr import Gf, Sdf, UsdGeom, Vt
 LIB_DIR = None          # None = the folder of the opened library.usda; or put the folder path here
 SOURCES = ["CFD (TRAF)", "MGN prediction", "CFD - MGN", "Rel. error %"]
 SRC_KEY = ["truth", "pred", "diff", "relerr"]
+VIEWS = ["Flow wheel", "Impeller (.jt)", "Side by side", "Overlay"]
+CLIM_MODES = ["Same for all cases", "Same within this geometry", "Each case its own"]
+
+
+class SurrogatePanel:
+    def __init__(self):
+        self.stage = omni.usd.get_context().get_stage()
+        lib = LIB_DIR or os.path.dirname(self.stage.GetRootLayer().realPath)
+        self.lib = lib
+        with open(os.path.join(lib, "index.json")) as f:
+            self.index = json.load(f)
+        self.geoms = self.index["geometries"]
+        self.quantities = self.index["quantities"]
+        self.cmaps = list(self.index["luts"].keys())
+        self.has_pred = self.index.get("has_pred", True)
+        self.src_options = [0, 1, 2, 3] if self.has_pred else [0]     # CFD-only data: no MGN / error
+        self.g, self.c, self.q, self.s = 0, 0, 0, (1 if self.has_pred else 0)
+        self.param_names = self.index.get("param_names")
+        self.kpi_names = self.index.get("kpi_names", [])
+        self._syncing = False
+        self.cmap = self.cmaps.index("viridis") if "viridis" in self.cmaps else 0
+        self.clim_mode = 0
+        self._fields, self._fields_key = None, None
+        self._setup_painted()
+        self.morph, self._orig_pts = {}, {}
+        self._hide_shroud()
+        self._front_camera()
+        self._npts = {}
+        self.playing = False
+        self._build()
+        asyncio.ensure_future(self._apply_next_frame())   # frames are built on the next UI update
+
+    # ---------------------------------------------------------------- data
+    def _layer(self, rel):
+        """The geometry's .usdc layer as the stage uses it (edits there reach all 13 copies)."""
+        want = os.path.normcase(os.path.abspath(os.path.join(self.lib, rel)))
+        for layer in self.stage.GetUsedLayers():
+            rp = layer.realPath
+            if rp and os.path.normcase(os.path.abspath(rp)) == want:
+                return layer
+        return Sdf.Layer.FindOrOpen(want)
+
+    def _load_fields(self, g):
+        if self._fields_key != g["key"]:
+            z = np.load(os.path.join(self.lib, g["fields"]))
+            self._fields = {k: z[k] for k in z.files}
+            self._fields_key = g["key"]
+        return self._fields
+
+    def _values(self, F, cid, imp, part, q, src):
+        t = F[f"{cid}/{imp}/{part}/{q}/truth"].astype(np.float64)
+        p = F[f"{cid}/{imp}/{part}/{q}/pred"].astype(np.float64)
+        if src == "truth":
+            return t
+        if src == "pred":
+            return p
+        d = t - p
+        if src == "diff":
+            return d
+        thr = 1e-3 if q == "speed" else np.finfo(np.float64).eps
+        r = np.zeros_like(d)
+        np.divide(100.0 * d, t, out=r, where=np.abs(t) > thr)
+        return r
+
+    def _clim(self, q, src):
+        k = "value" if src in ("truth", "pred") else src
+        if self.clim_mode == 0:
+            cases = [c for g in self.geoms for c in g["cases"]]
+        elif self.clim_mode == 1:
+            cases = self.geoms[self.g]["cases"]
+        else:
+            cases = [self.geoms[self.g]["cases"][self.c]]
+        lo = min(c["clim"][q][k][0] for c in cases)
+        hi = max(c["clim"][q][k][1] for c in cases)
+        return lo, hi
+
+    # ---------------------------------------------------------------- apply
+    def apply(self):
+        g = self.geoms[self.g]
+        self.c = min(self.c, len(g["cases"]) - 1)
+        case = g["cases"][self.c]
+        q, src = self.quantities[self.q], SRC_KEY[self.s]
+        show_flow = self.view in (0, 2, 3) or not self.painted
+        vis = lambda ok: UsdGeom.Tokens.inherited if ok else UsdGeom.Tokens.invisible
+        for i, gg in enumerate(self.geoms):            # only the chosen wheel is visible
+            prim = self.stage.GetPrimAtPath(f"/Library/{gg['prim']}")
+            if not prim:
+                continue
+            # the chosen wheel's file also holds the stage lights: keep it on, hide only its surfaces
+            UsdGeom.Imageable(prim).CreateVisibilityAttr().Set(vis(i == self.g))
+            for imp in prim.GetChildren():
+                if imp.GetName().startswith("Imp"):
+                    UsdGeom.Imageable(imp).CreateVisibilityAttr().Set(vis(show_flow))
+        if self.painted:
+            UsdGeom.Imageable(self.stage.GetPrimAtPath("/Library/Painted")).CreateVisibilityAttr().Set(
+                UsdGeom.Tokens.inherited if self.view in (1, 2, 3) else UsdGeom.Tokens.invisible)
+        part_rgb = {}
+        lo, hi = self._clim(q, src)
+        lut = np.asarray(self.index["luts"][self.cmaps[self.cmap]]["linear"], dtype=np.float32)
+        F = self._load_fields(g)
+        root = f"/Library/{g['prim']}"
+        report = not getattr(self, "_reported", False)
+        for imp, parts in g["parts"].items():
+            n = imp[-1]
+            imp_prim = self.stage.GetPrimAtPath(f"{root}/Imp{n}")
+            if not imp_prim:
+                print(f"[Surrogate explorer] missing prim {root}/Imp{n}")
+                continue
+            sectors = [c for c in imp_prim.GetChildren() if c.GetName().startswith("Sector_")]
+            if any(c.IsInstance() for c in sectors) and not getattr(self, "_warned", False):
+                self._warned = True
+                print("[Surrogate explorer] This library uses instanced copies that cannot be recolored. "
+                      "Rebuild it with the latest build_library.py.")
+            for part in parts:
+                v = self._values(F, case["id"], imp, part, q, src)
+                k = np.clip(np.round(np.nan_to_num((v - lo) / max(hi - lo, 1e-12)) * 255), 0, 255).astype(np.int32)
+                rgb = np.ascontiguousarray(lut[k], dtype=np.float32).reshape(-1, 3)
+                if imp == "imp1":
+                    part_rgb[part] = rgb
+                col = Vt.Vec3fArray.FromNumpy(rgb)
+                if len(col) != len(rgb):                     # safety net for older pxr builds
+                    col = Vt.Vec3fArray([Gf.Vec3f(*map(float, c)) for c in rgb])
+                tiled = {}
+                for sec in sectors:          # every one of the 13 copies
+                    prim = sec.GetChild(part)
+                    if not prim:
+                        continue
+                    pv = UsdGeom.PrimvarsAPI(prim).GetPrimvar("displayColor")
+                    key = (str(prim.GetPath()),)
+                    npts = self._npts.get(key)
+                    if npts is None:
+                        npts = len(UsdGeom.Mesh(prim).GetPointsAttr().Get() or [])
+                        self._npts[key] = npts
+                    if npts and npts != len(rgb) and npts % len(rgb) == 0:
+                        # flat wheels store every surface twice (front + back copy): repeat the colors
+                        reps = npts // len(rgb)
+                        if reps not in tiled:
+                            tiled[reps] = Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(np.tile(rgb, (reps, 1))))
+                        pv.Set(tiled[reps])
+                    else:
+                        pv.Set(col)
+                    if report and sec.GetName() == "Sector_00":
+                        npts = len(UsdGeom.Mesh(prim).GetPointsAttr().Get() or [])
+                        back = np.asarray(pv.Get(), dtype=np.float32)
+                        print(f"[Surrogate explorer] {imp}/{part}: points {npts}, colors {len(back)}, "
+                              f"interp {pv.GetInterpolation()}, value range {v.min():.4g}..{v.max():.4g}, "
+                              f"limits {lo:.4g}..{hi:.4g}, rgb min {back.min(0).round(3)} max {back.max(0).round(3)}")
+        self._reported = True
+        if self.painted:
+            self._place_impeller(side_by_side=self.view == 2)
+        if self.painted and self.view in (1, 2, 3):     # plain, unpainted metal
+            mesh = self.stage.GetPrimAtPath("/Library/Painted/Impeller")
+            if mesh:
+                n = len(UsdGeom.Mesh(mesh).GetPointsAttr().Get())
+                UsdGeom.PrimvarsAPI(mesh).GetPrimvar("displayColor").Set(
+                    Vt.Vec3fArray.FromNumpy(np.full((n, 3), 0.42, dtype=np.float32)))
+        m = case.get("meta", {})
+        if getattr(self, "kpi", None) is not None:
+            lines = []
+            if self.param_names:
+                lines.append("   ".join(f"{n}: {v:.2f}" for n, v in zip(self.param_names, g.get("params", []))))
+            lines += [f"{n}: {v:.4g}" for n, v in zip(self.kpi_names, g.get("kpi", []))]
+            self.kpi.text = "\n".join(lines)
+        if self.param_names:            # dataset described by geometry parameters (no op-point names)
+            self.info.text = f"{g['label']}   |   operating point {case['id']}"
+        else:
+            self.info.text = (f"{g['label']}   |   speed Mu/Mu_d {int(case['speed']) / 100:.2f}   flow m{case['run']}\n"
+                              f"mu_op {m.get('mu_op', float('nan')):.3f}   phi_op {m.get('phi_op', float('nan')):.3f}")
+        self.lo_label.text, self.hi_label.text = f"{lo:.4g}", f"{hi:.4g}"
+        self.title_label.text = f"{q}  -  {SOURCES[self.s]}"
+        if getattr(self, "case_label", None) is not None:
+            self.case_label.text = f"{self.c + 1} / {len(g['cases'])}   ({case['id']})"
+
+    # ---------------------------------------------------------------- UI
+    def _combo(self, label, items, start, on_change):
+        with ui.HStack(height=24):
+            ui.Label(label, width=110)
+            cb = ui.ComboBox(start, *items)
+        cb.model.add_item_changed_fn(lambda m, _i: on_change(m.get_item_value_model().as_int))
+        return cb
+
+    def _build(self):
+        self.window = ui.Window("Surrogate explorer", width=430, height=390)
+        with self.window.frame:
+            with ui.VStack(spacing=6, height=0):
+                self.geo_combo = self._combo("Geometry", [g["label"] for g in self.geoms], self.g, self._set_geom)
+                self.param_sliders = []
+                for j, name in enumerate(self.param_names or []):
+                    with ui.HStack(height=24, spacing=6):
+                        ui.Label(name, width=110)
+                        sl = ui.FloatSlider(min=0.0, max=1.0, step=0.01)
+                        sl.model.set_value(float(self.geoms[self.g]["params"][j]))
+                        sl.model.add_value_changed_fn(lambda m, j=j: self._set_param(j, m.as_float))
+                        self.param_sliders.append(sl)
+                self.op_frame = ui.Frame(build_fn=self._build_op, height=28)
+                self._combo("Quantity", self.quantities, self.q, lambda i: self._set("q", i))
+                self._combo("Source", [SOURCES[i] for i in self.src_options], 0 if not self.has_pred else self.s,
+                            lambda i: self._set_source(self.src_options[i]))
+                self.cmap_combo = self._combo("Color map", self.cmaps, self.cmap, self._set_cmap)
+                self._combo("Color limits", CLIM_MODES, self.clim_mode, lambda i: self._set("clim_mode", i))
+                if self.painted:
+                    self._combo("View", VIEWS, self.view, lambda i: self._set("view", i))
+                self.title_label = ui.Label("", height=20)
+                self.bar_frame = ui.Frame(build_fn=self._build_bar, height=18)
+                with ui.HStack(height=18):
+                    self.lo_label = ui.Label("", alignment=ui.Alignment.LEFT)
+                    self.hi_label = ui.Label("", alignment=ui.Alignment.RIGHT)
+                self.info = ui.Label("", height=40, word_wrap=True)
+                if self.kpi_names or self.param_names:
+                    ui.Label("Metrics", height=18)
+                    self.kpi = ui.Label("", height=20 * (len(self.kpi_names) + 1), word_wrap=True)
+                with ui.HStack(height=28, spacing=6):
+                    self.play_btn = ui.Button("Play", clicked_fn=self._toggle_play)
+                    ui.Label("sec/step", width=60)
+                    self.period = ui.FloatDrag(min=0.2, max=10.0, step=0.1, width=60)
+                    self.period.model.set_value(1.5)
+
+    def _build_op(self):
+        n = len(self.geoms[self.g]["cases"])
+        if n == 1:                       # one operating point per geometry: nothing to slide
+            self.slider, self.case_label = None, None
+            with ui.HStack(spacing=6):
+                ui.Label("Operating pt", width=110)
+                ui.Label(self.geoms[self.g]["cases"][0]["id"])
+            return
+        with ui.HStack(spacing=6):
+            ui.Label("Operating pt", width=110)
+            self.slider = ui.IntSlider(min=0, max=max(n - 1, 0))
+            self.slider.model.set_value(self.c)
+            self.slider.model.add_value_changed_fn(lambda m: self._set("c", m.as_int))
+            self.case_label = ui.Label("", width=150)
+
+    def _build_bar(self):
+        lut = self.index["luts"][self.cmaps[self.cmap]]["srgb"]
+        with ui.HStack():
+            for i in range(0, 256, 8):
+                r, g, b = (int(255 * x) for x in lut[i])
+                ui.Rectangle(style={"background_color": ui.color(r, g, b)})
+
+    # ---------------------------------------------------------------- events
+    def _front_camera(self):
+        """FrontCam: like AxialCam (orthographic, along the shaft) but from the INLET side,
+        where the blades and the painted surfaces face. AxialCam (team view) looks at the back."""
+        from pxr import Usd
+        g = self.geoms[0]
+        wheel = self.stage.GetPrimAtPath(f"/Library/{g['prim']}")
+        cam_src = self.stage.GetPrimAtPath(f"/Library/{g['prim']}/Cameras/AxialCam")
+        if not wheel or not cam_src:
+            return
+        cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render])
+        box = cache.ComputeWorldBound(wheel).ComputeAlignedRange()
+        c = (box.GetMin() + box.GetMax()) * 0.5
+        R = max(box.GetMax()[1] - box.GetMin()[1], box.GetMax()[2] - box.GetMin()[2]) / 2.0
+        axial = UsdGeom.Xformable(cam_src).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
+        eye_back = axial.ExtractTranslation()
+        d = Gf.Vec3d(eye_back - c)
+        eye = c - d                                   # mirror of AxialCam through the wheel centre
+        cam = UsdGeom.Camera.Define(self.stage, "/Library/FrontCam")
+        src = UsdGeom.Camera(cam_src)
+        cam.CreateProjectionAttr(src.GetProjectionAttr().Get())
+        for a in ("HorizontalAperture", "VerticalAperture", "FocalLength"):
+            v = getattr(src, f"Get{a}Attr")().Get()
+            if v is not None:
+                getattr(cam, f"Create{a}Attr")(v)
+        cam.CreateClippingRangeAttr(Gf.Vec2f(0.01, float(10 * (d.GetLength() + R))))
+        m = Gf.Matrix4d().SetLookAt(eye, c, Gf.Vec3d(0, 0, 1)).GetInverse()
+        xf = UsdGeom.Xformable(cam)
+        xf.ClearXformOpOrder()
+        xf.AddTransformOp().Set(m)
+
+    def _place_impeller(self, side_by_side):
+        """Move the metal impeller next to the flow wheel (side by side) or back in place."""
+        from pxr import Usd
+        prim = self.stage.GetPrimAtPath("/Library/Painted")
+        if not prim:
+            return
+        if not hasattr(self, "_side_offset"):
+            g = self.geoms[self.g]
+            wheel = self.stage.GetPrimAtPath(f"/Library/{g['prim']}")
+            cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render])
+            box = cache.ComputeWorldBound(wheel).ComputeAlignedRange()
+            self._side_offset = 1.15 * (box.GetMax()[1] - box.GetMin()[1])   # one wheel width apart
+        xf = UsdGeom.Xformable(prim)
+        op = next((o for o in xf.GetOrderedXformOps() if o.GetOpName() == "xformOp:translate:side"), None)
+        if op is None:
+            op = xf.AddTranslateOp(opSuffix="side")
+        op.Set(Gf.Vec3d(0.0, self._side_offset if side_by_side else 0.0, 0.0))
+
+    def _setup_morph(self):
+        """Flow surfaces morphed onto the .jt shape (made by morph_flow.py), if present."""
+        path = os.path.join(self.lib, "morph_maps.npz")
+        self.morph = {}
+        self._orig_pts = {}
+        if os.path.exists(path):
+            z = np.load(path)
+            self.morph = {k: z[k] for k in z.files}
+            print("[Surrogate explorer] morph found -> View: 'Flow on .jt shape'")
+
+    def _apply_morph(self, g, on):
+        """Swap the flow surfaces' points: morphed onto the .jt (on) or the original CFD shape."""
+        if not on:
+            if getattr(self, "_morph_on", False):
+                self._hide_shroud()
+                self._morph_on = False
+            for path, pts in self._orig_pts.items():     # put every changed surface back
+                prim = self.stage.GetPrimAtPath(path)
+                if prim:
+                    UsdGeom.Mesh(prim).GetPointsAttr().Set(pts)
+            self._orig_pts = {}
+            return
+        wheel = self.stage.GetPrimAtPath(f"/Library/{g['prim']}")
+        if not wheel or not self.morph:
+            return
+        for imp in wheel.GetChildren():
+            if not imp.GetName().startswith("Imp"):
+                continue
+            for sec in imp.GetChildren():
+                for part in sec.GetChildren():
+                    key = f"{g['key']}/{part.GetName()}"
+                    if key not in self.morph:
+                        continue
+                    mesh = UsdGeom.Mesh(part)
+                    path = str(part.GetPath())
+                    cur = mesh.GetPointsAttr().Get()
+                    if path not in self._orig_pts:
+                        self._orig_pts[path] = cur
+                    new = self.morph[key]
+                    if len(cur) != len(new) and len(cur) % len(new) == 0:   # flat builds: front+back copy
+                        new = np.tile(new, (len(cur) // len(new), 1))
+                    if len(cur) != len(new):
+                        continue
+                    mesh.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(new, dtype=np.float32)))
+                    lo, hi = new.min(0), new.max(0)
+                    mesh.GetExtentAttr().Set(Vt.Vec3fArray([Gf.Vec3f(*map(float, lo)), Gf.Vec3f(*map(float, hi))]))
+        self._morph_on = True
+
+    def _hide_shroud(self):
+        """The shroud is only there to paint the inside of the metal cover: in the flow wheel it
+        would hide the blades, so keep it invisible there."""
+        lib = self.stage.GetPrimAtPath("/Library")
+        for prim in (lib.GetChildren() if lib else []):
+            for imp in prim.GetChildren():
+                for sec in imp.GetChildren():
+                    s = sec.GetChild("shroud")
+                    if s:
+                        UsdGeom.Imageable(s).CreateVisibilityAttr().Set(UsdGeom.Tokens.invisible)
+
+    def _setup_painted(self):
+        """Metal impeller painted with the flow (made by paint_impeller.py), if present."""
+        usd = os.path.join(self.lib, "painted_impeller.usdc")
+        maps = os.path.join(self.lib, "painted_maps.npz")
+        self.painted = os.path.exists(usd) and os.path.exists(maps)
+        self.view = 0
+        if not self.painted:
+            return
+        z = np.load(maps)
+        self.paint_maps = {k: z[k] for k in z.files}
+        prim = self.stage.GetPrimAtPath("/Library/Painted")
+        if not prim:
+            prim = self.stage.DefinePrim("/Library/Painted", "Xform")
+            prim.GetReferences().AddReference("./painted_impeller.usdc")
+        print("[Surrogate explorer] .jt impeller found -> Views: Impeller / Side by side / Overlay")
+
+    def _paint(self, g, part_rgb):
+        code = self.paint_maps.get(f"{g['key']}/code")
+        idx = self.paint_maps.get(f"{g['key']}/idx")
+        mesh = self.stage.GetPrimAtPath("/Library/Painted/Impeller")
+        if code is None or not mesh:
+            return
+        w = self.paint_maps.get(f"{g['key']}/w")
+        rgb = np.full((len(code), 3), 0.22, dtype=np.float32)          # metal grey where no flow
+        for c_, part in ((0, "blade"), (1, "hub"), (2, "shroud")):
+            if part in part_rgb:
+                sel = code == c_
+                if idx.ndim == 2 and w is not None:                      # blend of k nearest values
+                    rgb[sel] = (part_rgb[part][idx[sel]] * w[sel][..., None].astype(np.float32)).sum(1)
+                else:
+                    rgb[sel] = part_rgb[part][idx[sel]]
+        UsdGeom.PrimvarsAPI(mesh).GetPrimvar("displayColor").Set(
+            Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(rgb)))
+
+    def _set(self, attr, value):
+        setattr(self, attr, value)
+        self.apply()
+
+    def _set_geom(self, i):
+        self.g, self.c = i, 0
+        self.op_frame.rebuild()
+        if self.param_names and not self._syncing:     # move the sliders to this geometry's values
+            self._syncing = True
+            for j, sl in enumerate(self.param_sliders):
+                sl.model.set_value(float(self.geoms[i]["params"][j]))
+            self._syncing = False
+        asyncio.ensure_future(self._apply_next_frame())
+
+    def _set_param(self, j, value):
+        """Slider moved: show the available geometry closest to the slider values."""
+        if self._syncing:
+            return
+        want = [sl.model.as_float for sl in self.param_sliders]
+        d = [sum((a - b) ** 2 for a, b in zip(g["params"], want)) for g in self.geoms]
+        best = int(np.argmin(d))
+        if best != self.g:
+            self._syncing = True
+            self.geo_combo.model.get_item_value_model().set_value(best)
+            self._syncing = False
+            self.g, self.c = best, 0
+            self.op_frame.rebuild()
+            asyncio.ensure_future(self._apply_next_frame())
+
+    def _set_source(self, i):
+        self.s = i
+        want = "RdBu_r" if SRC_KEY[i] in ("diff", "relerr") else "viridis"
+        if want in self.cmaps:
+            self.cmap = self.cmaps.index(want)
+            self.cmap_combo.model.get_item_value_model().set_value(self.cmap)
+        self.bar_frame.rebuild()
+        self.apply()
+
+    def _set_cmap(self, i):
+        self.cmap = i
+        self.bar_frame.rebuild()
+        self.apply()
+
+    async def _apply_next_frame(self):
+        import omni.kit.app
+        await omni.kit.app.get_app().next_update_async()
+        self.apply()
+
+    def _toggle_play(self):
+        self.playing = not self.playing
+        self.play_btn.text = "Stop" if self.playing else "Play"
+        if self.playing:
+            asyncio.ensure_future(self._play())
+
+    async def _play(self):
+        while self.playing:
+            await asyncio.sleep(max(0.2, self.period.model.as_float))
+            if not self.playing:
+                break
+            n = len(self.geoms[self.g]["cases"])
+            if self.slider is not None and n > 1:
+                self.slider.model.set_value((self.c + 1) % n)
+            else:                        # single operating point: step through the geometries
+                self.geo_combo.model.get_item_value_model().set_value((self.g + 1) % len(self.geoms))
+
+
+try:                                       # running the script again replaces the old panel
+    _SURROGATE_PANEL.playing = False       # noqa: F821
+    _SURROGATE_PANEL.window.destroy()      # noqa: F821
+except NameError:
+    pass
+_SURROGATE_PANEL = SurrogatePanel()
+
+
+
+
+
+
+
+
+
+
+
+
+"""
+Surrogate explorer panel for Isaac Sim (run it in Window > Script Editor).
+
+1. File > Open  ->  library/library.usda   (made by build_library.py)
+2. Window > Script Editor, open this file, Run (Ctrl+Enter).
+
+Geometry dropdown  -> shows that wheel (all are preloaded, only visibility changes)
+Operating point    -> only the colors change (values are precomputed), so it is instant
+Quantity / Source  -> p, T, speed  /  CFD, MGN, CFD-MGN, rel. error %
+Play               -> steps through the operating points (for recording the video)
+
+Edits are made in memory only. When closing, choose "Don't save".
+"""
+import asyncio
+import json
+import os
+
+import numpy as np
+import omni.ui as ui
+import omni.usd
+from pxr import Gf, Sdf, UsdGeom, Vt
+
+LIB_DIR = None          # None = the folder of the opened library.usda; or put the folder path here
+SOURCES = ["CFD (TRAF)", "MGN prediction", "CFD - MGN", "Rel. error %"]
+SRC_KEY = ["truth", "pred", "diff", "relerr"]
 VIEWS = ["Flow wheel", "Painted impeller", "Both", "Flow on .jt shape"]
 CLIM_MODES = ["Same for all cases", "Same within this geometry", "Each case its own"]
 
