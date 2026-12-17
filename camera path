@@ -1,0 +1,122 @@
+"""
+Camera path for the video (Isaac Sim, Window > Script Editor). It only animates the camera,
+so every shot recorded with it lines up frame by frame.
+
+  0  - 14 s  starts at the front of the impeller, slow steady 360 deg orbit at a 3/4 angle
+ 14  - 16 s  eases back to straight in front
+ 16  - 22 s  holds in front (the transition is added here by stitch_video.py)
+
+Record each shot with the SAME path (Movie Capture -> camera AnimCam, all frames, 24 fps, PNG):
+  Shot 1 (metal):  panel View = "Impeller (.jt)",  SHOT = "metal"  (adds a metal material)
+  Shot 2 (flow):   panel View = "Flow wheel",      SHOT = "flow"   (Geometry A, p, MGN prediction)
+  Shot 3+ :        panel View = "Flow wheel", next Geometry, SHOT = "flow"
+                   (these only need the hold: frames 384-528)
+Then:  python stitch_video.py shot_metal shot_flowA shot_flowB ... -o surrogate_video.mp4
+"""
+import math
+
+import omni.usd
+from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdShade
+
+SHOT = "metal"            # "metal" or "flow"
+FPS = 24
+T_ORBIT, T_FRONT, T_END = 14.0, 16.0, 22.0
+ELEV0, ELEV = 18.0, 55.0  # start / orbit angle away from the front axis (deg)
+DIST = 4.6                # camera distance, in impeller radii
+FRONT_LIGHT = 500.0
+
+stage = omni.usd.get_context().get_stage()
+CAM, LIGHT, LOOKS = "/Library/AnimCam", "/Library/AnimLights", "/Library/AnimLooks"
+F = lambda t: int(round(t * FPS))
+ease = lambda u: 0.5 - 0.5 * math.cos(math.pi * min(max(u, 0.0), 1.0))
+
+metal = stage.GetPrimAtPath("/Library/Painted")
+if not metal:
+    raise RuntimeError("No /Library/Painted (the .jt impeller) in this stage")
+for p in (CAM, LIGHT, LOOKS):
+    if stage.GetPrimAtPath(p):
+        stage.RemovePrim(p)
+UsdShade.MaterialBindingAPI(metal).UnbindAllBindings()
+
+# size and direction: centre and radius of the .jt; front = the side opposite the team AxialCam
+cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render])
+b = cache.ComputeWorldBound(metal).ComputeAlignedRange()
+c = Gf.Vec3d((b.GetMin() + b.GetMax()) * 0.5)
+R = 0.5 * max(b.GetMax()[1] - b.GetMin()[1], b.GetMax()[2] - b.GetMin()[2])
+back = 1.0
+for w in stage.GetPrimAtPath("/Library").GetChildren():
+    ax = stage.GetPrimAtPath(f"{w.GetPath()}/Cameras/AxialCam")
+    if ax:
+        e = UsdGeom.Xformable(ax).ComputeLocalToWorldTransform(Usd.TimeCode.Default()).ExtractTranslation()
+        back = 1.0 if e[0] >= c[0] else -1.0
+        break
+front = Gf.Vec3d(-back, 0, 0)
+
+n_end = F(T_END)
+stage.SetStartTimeCode(0)
+stage.SetEndTimeCode(n_end)
+stage.SetTimeCodesPerSecond(FPS)
+stage.SetFramesPerSecond(FPS)
+try:
+    import omni.timeline
+    tl = omni.timeline.get_timeline_interface()
+    tl.set_time_codes_per_second(FPS)
+    tl.set_start_time(0.0)
+    tl.set_end_time(n_end / FPS)
+except Exception:
+    pass
+
+cam = UsdGeom.Camera.Define(stage, CAM)
+cam.CreateProjectionAttr(UsdGeom.Tokens.perspective)
+cam.CreateFocalLengthAttr(24.0)
+cam.CreateHorizontalApertureAttr(20.955)
+cam.CreateVerticalApertureAttr(20.955 * 9 / 16)
+cam.CreateClippingRangeAttr(Gf.Vec2f(0.01 * R, 200.0 * R))
+op = UsdGeom.Xformable(cam).AddTransformOp()
+
+
+def turn(u, a=0.12):
+    """0..1 with constant speed in the middle and smooth start/stop."""
+    if u < a:
+        return u * u / (2 * a * (1 - a))
+    if u > 1 - a:
+        return 1 - (1 - u) ** 2 / (2 * a * (1 - a))
+    return (u - a / 2) / (1 - a)
+
+
+def pose(t):
+    if t <= T_ORBIT:
+        u = t / T_ORBIT
+        alpha = ELEV0 + (ELEV - ELEV0) * math.sin(math.pi * u)      # front -> 3/4 -> front
+        psi = 360.0 * turn(u)
+    elif t <= T_FRONT:
+        alpha, psi = ELEV0 * (1 - ease((t - T_ORBIT) / (T_FRONT - T_ORBIT))), 360.0
+    else:
+        alpha, psi = 0.0, 360.0
+    a, p = math.radians(alpha), math.radians(psi - 90.0)
+    eye = c + DIST * R * (math.cos(a) * front + math.sin(a) * Gf.Vec3d(0, math.cos(p), math.sin(p)))
+    return Gf.Matrix4d().SetLookAt(eye, c, Gf.Vec3d(0, 0, 1)).GetInverse()
+
+
+for f in range(n_end + 1):
+    op.Set(pose(f / FPS), Usd.TimeCode(f))
+
+# light from the front, so both shots are lit the same way
+UsdGeom.Scope.Define(stage, LIGHT)
+fl = UsdLux.DistantLight.Define(stage, LIGHT + "/Front")
+fl.CreateIntensityAttr(FRONT_LIGHT)
+fl.CreateAngleAttr(2.0)
+UsdGeom.Xformable(fl).AddTransformOp().Set(
+    Gf.Matrix4d().SetLookAt(c + 3 * R * front + Gf.Vec3d(0, 0, R), c, Gf.Vec3d(0, 0, 1)).GetInverse())
+
+if SHOT == "metal":
+    mat = UsdShade.Material.Define(stage, LOOKS + "/Metal")
+    sh = UsdShade.Shader.Define(stage, LOOKS + "/Metal/Surface")
+    sh.CreateIdAttr("UsdPreviewSurface")
+    sh.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.55, 0.56, 0.58))
+    sh.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(0.6)
+    sh.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.35)
+    mat.CreateSurfaceOutput().ConnectToSource(sh.ConnectableAPI(), "surface")
+    UsdShade.MaterialBindingAPI.Apply(metal).Bind(mat, UsdShade.Tokens.strongerThanDescendants)
+
+print(f"[Camera] {SHOT} shot: {n_end + 1} frames ({T_END:.0f} s). Viewport camera -> AnimCam, then Movie Capture.")
