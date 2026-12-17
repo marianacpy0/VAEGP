@@ -1,0 +1,241 @@
+"""
+Animation for the video (Isaac Sim, Window > Script Editor). Same look as the version with the
+cool transition, without the overlap problems:
+
+  0  - 12 s   slow 360 deg orbit around the metal impeller (.jt), starting from its front
+ 12  - 14.5   glide to straight in front
+ 15 s         metal -> flow wheel in grey (same framing)
+ 15.2 - 19    the flow colours sweep around the wheel while the camera swings to the back (team view)
+ 19  - 21     hold
+ then, per extra geometry (5 s): colours fade to grey -> next geometry (grey) -> colours sweep in -> hold
+
+How it avoids the glitches: nothing is hidden or moved during the animation. The metal impeller
+and each geometry wheel are placed FAR APART once (static), and the camera jumps from one to the
+next at the swap moments with exactly the same framing. Only the camera and the colours animate.
+
+Before running:
+  1. Close the stage WITHOUT saving, reopen library_t40_pred/library.usda (clears old attempts).
+  2. Run surrogate_panel_final.py. Pick Geometry, Quantity (p), Source (MGN prediction), View = Overlay.
+  3. Run this script. Viewport camera -> AnimCam. Play, or scrub the timeline.
+  4. Record: Movie Capture -> camera AnimCam, all frames, 24 fps.
+  Don't touch the panel afterwards (close the stage without saving to start over).
+"""
+import builtins
+import math
+
+import numpy as np
+import omni.usd
+from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdShade, Vt
+
+FPS = 24
+GEOMETRIES = None          # None = all (panel's current one first); e.g. ["Geometry A", "Geometry C"]; [] = only one
+T_ORBIT, T_GLIDE, T_SWAP = 12.0, 14.5, 15.0
+T_REVEAL0, T_REVEAL1, T_HOLD = 15.2, 19.0, 21.0
+SEG = 5.0
+FADE = 0.8
+GREY = 0.42
+METALLIC = 0.6
+FRONT_LIGHT = 400.0
+
+stage = omni.usd.get_context().get_stage()
+F = lambda t: int(round(t * FPS))
+ease = lambda u: 0.5 - 0.5 * math.cos(math.pi * min(max(u, 0.0), 1.0))
+CAM, LIGHTS, LOOKS = "/Library/AnimCam", "/Library/AnimLights", "/Library/AnimLooks"
+
+
+def imps(w):
+    return [p for p in w.GetChildren() if p.GetName().startswith("Imp")]
+
+
+def parts(w):
+    out = []
+    for imp in imps(w):
+        secs = sorted([s for s in imp.GetChildren() if s.GetName().startswith("Sector_")], key=lambda s: s.GetName())
+        for k, sec in enumerate(secs):
+            for part in sec.GetChildren():
+                if part.IsA(UsdGeom.Mesh) and part.GetName() != "shroud":
+                    out.append((k, len(secs), part))
+    return out
+
+
+def place(prim, offset):
+    """Static (not animated) move of a whole object."""
+    xf = UsdGeom.Xformable(prim)
+    op = next((o for o in xf.GetOrderedXformOps() if o.GetOpName() == "xformOp:translate:tour"), None)
+    if op is None:
+        op = xf.AddTranslateOp(opSuffix="tour")
+        xf.SetXformOpOrder([op] + [o for o in xf.GetOrderedXformOps() if o.GetOpName() != "xformOp:translate:tour"])
+    op.Set(Gf.Vec3d(*offset))
+
+
+def turn(u, a=0.12):
+    if u < a:
+        return u * u / (2 * a * (1 - a))
+    if u > 1 - a:
+        return 1 - (1 - u) ** 2 / (2 * a * (1 - a))
+    return (u - a / 2) / (1 - a)
+
+
+metal = stage.GetPrimAtPath("/Library/Painted")
+panel = getattr(builtins, "_SURROGATE_PANEL_OBJ", None)
+if not metal:
+    raise RuntimeError("No /Library/Painted (the .jt impeller)")
+if panel is None:
+    raise RuntimeError("Run surrogate_panel_final.py first (View = Overlay)")
+for p in (CAM, LIGHTS, LOOKS):
+    if stage.GetPrimAtPath(p):
+        stage.RemovePrim(p)
+
+# ------------------------------------------------------------------ which geometries
+order = [panel.g] + [i for i in range(len(panel.geoms)) if i != panel.g]
+if GEOMETRIES is not None:
+    order = [panel.g] + [i for i in order[1:] if panel.geoms[i]["label"] in GEOMETRIES]
+g0, c0 = panel.g, panel.c
+colours = {}
+for i in order:                                    # colours exactly as the panel shows them
+    panel.g, panel.c = i, 0
+    panel.apply()
+    w = stage.GetPrimAtPath(f"/Library/{panel.geoms[i]['prim']}")
+    for k, n, part in parts(w):
+        attr = UsdGeom.PrimvarsAPI(part).GetPrimvar("displayColor").GetAttr()
+        for t in attr.GetTimeSamples():
+            attr.ClearAtTime(t)
+    colours[i] = {str(p.GetPath()): np.asarray(UsdGeom.PrimvarsAPI(p).GetPrimvar("displayColor").Get(),
+                                               dtype=np.float32) for k, n, p in parts(w)}
+panel.g, panel.c = g0, c0
+used = [stage.GetPrimAtPath(f"/Library/{panel.geoms[i]['prim']}") for i in order]
+
+# ------------------------------------------------------------------ sizes
+cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render])
+for w in used:
+    place(w, (0, 0, 0))
+place(metal, (0, 0, 0))
+bw = cache.ComputeWorldBound(used[0]).ComputeAlignedRange()
+bm = cache.ComputeWorldBound(metal).ComputeAlignedRange()
+c = Gf.Vec3d((bm.GetMin() + bm.GetMax()) * 0.5)
+R_metal = 0.5 * max(bm.GetMax()[1] - bm.GetMin()[1], bm.GetMax()[2] - bm.GetMin()[2])
+R_flow = 0.5 * max(bw.GetMax()[1] - bw.GetMin()[1], bw.GetMax()[2] - bw.GetMin()[2])
+back = 1.0
+ax = stage.GetPrimAtPath(f"{used[0].GetPath()}/Cameras/AxialCam")
+if ax:
+    e = UsdGeom.Xformable(ax).ComputeLocalToWorldTransform(Usd.TimeCode.Default()).ExtractTranslation()
+    back = 1.0 if e[0] >= c[0] else -1.0
+ex = Gf.Vec3d(back, 0, 0)
+
+# ------------------------------------------------------------------ static layout: far apart
+GAP = 40.0 * R_flow
+offs = {"metal": Gf.Vec3d(0, -GAP, 0)}
+for j, w in enumerate(used):
+    offs[j] = Gf.Vec3d(0, GAP * j, 0)
+place(metal, offs["metal"])
+UsdGeom.Imageable(metal).GetVisibilityAttr().Set(UsdGeom.Tokens.inherited)
+for j, w in enumerate(used):
+    place(w, offs[j])
+    UsdGeom.Imageable(w).GetVisibilityAttr().Set(UsdGeom.Tokens.inherited)
+    for imp in imps(w):
+        UsdGeom.Imageable(imp).GetVisibilityAttr().Set(UsdGeom.Tokens.inherited)
+    lights = stage.GetPrimAtPath(f"{w.GetPath()}/Lights")       # only the first wheel's lights (no double light)
+    if lights:
+        UsdGeom.Imageable(lights).GetVisibilityAttr().Set(
+            UsdGeom.Tokens.inherited if j == 0 else UsdGeom.Tokens.invisible)
+for w in stage.GetPrimAtPath("/Library").GetChildren():          # geometries not used: hidden
+    if w.GetName().startswith("G_") and all(w.GetPath() != u.GetPath() for u in used):
+        UsdGeom.Imageable(w).GetVisibilityAttr().Set(UsdGeom.Tokens.invisible)
+
+# ------------------------------------------------------------------ timeline
+n_end = F(T_HOLD + SEG * (len(used) - 1))
+stage.SetStartTimeCode(0)
+stage.SetEndTimeCode(n_end)
+stage.SetTimeCodesPerSecond(FPS)
+stage.SetFramesPerSecond(FPS)
+try:
+    import omni.timeline
+    tl = omni.timeline.get_timeline_interface()
+    tl.set_time_codes_per_second(FPS)
+    tl.set_start_time(0.0)
+    tl.set_end_time(n_end / FPS)
+except Exception:
+    pass
+
+# ------------------------------------------------------------------ camera (the only thing that moves)
+cam = UsdGeom.Camera.Define(stage, CAM)
+cam.CreateProjectionAttr(UsdGeom.Tokens.perspective)
+cam.CreateFocalLengthAttr(24.0)
+cam.CreateHorizontalApertureAttr(20.955)
+cam.CreateVerticalApertureAttr(20.955 * 9 / 16)
+cam.CreateClippingRangeAttr(Gf.Vec2f(0.01 * R_metal, 12.0 * R_flow))     # far objects are cut off
+op = UsdGeom.Xformable(cam).AddTransformOp()
+D_orbit, D_back = 4.6 * R_metal, 2.6 * R_flow
+starts = [T_SWAP] + [T_HOLD + SEG * (j - 1) + 0.7 for j in range(1, len(used))]
+
+
+def target(t):
+    if t < T_SWAP:
+        return c + offs["metal"]
+    j = max(j for j, s in enumerate(starts) if t >= s)
+    return c + offs[j]
+
+
+def pose(t):
+    if t <= T_ORBIT:                                   # from the front, round the impeller, back to the front
+        u = t / T_ORBIT
+        alpha, psi, D = 18.0 + 40.0 * math.sin(math.pi * u), 360.0 * turn(u), D_orbit
+    elif t <= T_GLIDE:
+        alpha, psi, D = 18.0 * (1 - ease((t - T_ORBIT) / (T_GLIDE - T_ORBIT))), 360.0, D_orbit
+    elif t <= T_REVEAL0:
+        alpha, psi, D = 0.0, 360.0, D_orbit
+    elif t <= T_REVEAL1:                               # swing round the side to the back (team view)
+        u = ease((t - T_REVEAL0) / (T_REVEAL1 - T_REVEAL0))
+        alpha, psi, D = 180.0 * u, 360.0, D_orbit + u * (D_back - D_orbit)
+    else:
+        u = (t - T_REVEAL1) / max(n_end / FPS - T_REVEAL1, 1e-6)
+        alpha, psi, D = 180.0, 360.0, D_back * (1 - 0.08 * u)
+    a, p = math.radians(alpha), math.radians(psi - 90.0)
+    ct = target(t)
+    eye = ct + D * (-math.cos(a) * ex + math.sin(a) * Gf.Vec3d(0, math.cos(p), math.sin(p)))
+    return Gf.Matrix4d().SetLookAt(eye, ct, Gf.Vec3d(0, 0, 1)).GetInverse()
+
+
+for f in range(n_end + 1):
+    op.Set(pose(f / FPS), Usd.TimeCode(f))
+
+# ------------------------------------------------------------------ lights and metal look
+UsdGeom.Scope.Define(stage, LIGHTS)
+fl = UsdLux.DistantLight.Define(stage, LIGHTS + "/Front")        # distant light: same everywhere
+fl.CreateIntensityAttr(FRONT_LIGHT)
+fl.CreateAngleAttr(2.0)
+UsdGeom.Xformable(fl).AddTransformOp().Set(
+    Gf.Matrix4d().SetLookAt(c - 3 * R_metal * ex + Gf.Vec3d(0, 0, R_metal), c, Gf.Vec3d(0, 0, 1)).GetInverse())
+mat = UsdShade.Material.Define(stage, LOOKS + "/Metal")
+sh = UsdShade.Shader.Define(stage, LOOKS + "/Metal/Surface")
+sh.CreateIdAttr("UsdPreviewSurface")
+sh.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.55, 0.56, 0.58))
+sh.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(METALLIC)
+sh.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.35)
+mat.CreateSurfaceOutput().ConnectToSource(sh.ConnectableAPI(), "surface")
+UsdShade.MaterialBindingAPI.Apply(metal).Bind(mat, UsdShade.Tokens.strongerThanDescendants)
+
+# ------------------------------------------------------------------ colour sweep (worked before)
+for j, i in enumerate(order):
+    w = used[j]
+    r0 = T_REVEAL0 if j == 0 else starts[j] + 0.1
+    r1 = T_REVEAL1 if j == 0 else starts[j] + 1.9
+    fade_out = (starts[j + 1] - 0.7, starts[j + 1] - 0.05) if j + 1 < len(used) else None
+    for k, n, part in parts(w):
+        col = colours[i].get(str(part.GetPath()))
+        if col is None or col.size == 0:
+            continue
+        grey = Vt.Vec3fArray.FromNumpy(np.full(col.shape, GREY, dtype=np.float32))
+        colv = Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(col))
+        t0 = r0 + k * (r1 - r0 - FADE) / max(n - 1, 1)
+        attr = UsdGeom.PrimvarsAPI(part).GetPrimvar("displayColor").GetAttr()
+        attr.Set(grey, Usd.TimeCode(0))
+        attr.Set(grey, Usd.TimeCode(F(t0)))
+        attr.Set(colv, Usd.TimeCode(F(t0 + FADE)))
+        if fade_out:
+            attr.Set(colv, Usd.TimeCode(F(fade_out[0])))
+            attr.Set(grey, Usd.TimeCode(F(fade_out[1])))
+
+labels = " -> ".join(panel.geoms[i]["label"] for i in order)
+print(f"[Animation] {n_end + 1} frames ({n_end / FPS:.0f} s). Geometries: {labels}. "
+      "Viewport camera -> AnimCam, then Play. To start over: close the stage without saving.")
