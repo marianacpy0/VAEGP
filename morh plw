@@ -72,6 +72,193 @@ def smooth_field(D, F, n, fixed, iters):
     return D
 
 
+def morph_part(P, F, part, S, SN, trees, fc, R2, passage=None, k=24, max_d=0.05, eps=0.004):
+    """New positions for the points P of one CFD surface (library frame).
+    trees: {side: (cKDTree, sample ids)} for blades (+1/-1, search only the same blade side),
+    {0: (...)} = all samples, for the walls."""
+    n = len(P)
+    Nc = pca_normals(P)
+    groups = ([(sd, np.flatnonzero(fc.local_side(P) == sd)) for sd in (-1, 1)] if part == "blade"
+              else [(0, np.arange(n))])
+    best_d = np.full(n, np.inf)
+    best_s = np.zeros(n, dtype=np.int64)
+    for sd, rows in groups:
+        if not len(rows):
+            continue
+        tree, ids = trees[sd]
+        d, nb = tree.query(P[rows], k=k, distance_upper_bound=max_d * R2, workers=-1)
+        valid = np.isfinite(d)
+        nbc = ids[np.where(valid, nb, 0)]
+        par = np.abs(np.einsum("ni,nki->nk", Nc[rows], SN[nbc])) > 0.6      # parallel faces only
+        dd = np.where(valid & par, d, np.inf)
+        j = np.argmin(dd, axis=1)
+        best_d[rows] = dd[np.arange(len(rows)), j]
+        best_s[rows] = nbc[np.arange(len(rows)), j]
+    got = np.isfinite(best_d)
+    s = best_s
+    # move each point onto the tangent plane of the matched .jt face (keeps its spacing)
+    ns = SN[s]
+    D = np.zeros((n, 3))
+    D[got] = -np.einsum("ni,ni->n", P[got] - S[s[got]], ns[got])[:, None] * ns[got]
+    # a hair to the FLOW side of the metal (never into it)
+    if part == "blade":                 # away from the blade centreline, around the shaft
+        th = np.arctan2(P[:, 2], P[:, 1])
+        e_th = np.c_[np.zeros(n), -np.sin(th), np.cos(th)]
+        sd = fc.local_side(P)
+        side = np.sign(np.einsum("ni,ni->n", ns, sd[:, None] * e_th))
+    else:                               # hub / shroud: toward the passage between hub and cover
+        step = 0.06 * R2
+        rp, xp, _ = fc.coords(P + step * ns)
+        rm, xm, _ = fc.coords(P - step * ns)
+        dp, _ = passage.query(np.c_[rp, xp], k=1, workers=-1)
+        dm, _ = passage.query(np.c_[rm, xm], k=1, workers=-1)
+        side = np.sign(dm - dp)
+    side[side == 0] = 1
+    D[got] += (eps * R2) * side[got, None] * ns[got]
+    D = smooth_field(D, F, n, got, iters=25)
+    return (P + D).astype(np.float32), float(got.mean()), float(np.median(np.linalg.norm(D[got], axis=1)) / R2)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("library")
+    ap.add_argument("jt_usd")
+    ap.add_argument("--fit")
+    ap.add_argument("--blades", type=int, default=15)
+    ap.add_argument("--samples", type=int, default=1_000_000)
+    args = ap.parse_args(argv)
+    from scipy.spatial import cKDTree
+
+    fit_path = args.fit or os.path.splitext(args.jt_usd)[0] + "_fit.json"
+    with open(fit_path) as f:
+        fit = json.load(f)
+    with open(os.path.join(args.library, "index.json")) as f:
+        index = json.load(f)
+    R = np.asarray(fit["matrix"], dtype=np.float64)
+    c = np.asarray(fit["center"], dtype=np.float64)
+    T = np.asarray(fit.get("translate", [fit["translate_x"], 0.0, 0.0]), dtype=np.float64)
+    V, F = FI.load_jt_mesh(args.jt_usd)
+    VL = ((V - c) * fit["scale"]) @ R.T + T
+    S, SN = sample_with_normals(VL, F, args.samples, np.random.default_rng(0))
+    print(f".jt: {len(F):,} triangles -> {len(S):,} surface samples")
+    fj = PI.BladeFrame(S[FI.blade_points(S, args.blades)], args.blades)
+    side_j = fj.local_side(S)
+    trees = {0: (cKDTree(S), np.arange(len(S)))}
+    for sd in (-1, 1):
+        ids = np.flatnonzero(side_j == sd)
+        trees[sd] = (cKDTree(S[ids]), ids)
+
+    out = {}
+    for g in index["geometries"]:
+        z = np.load(os.path.join(args.library, g["fields"]))
+        cid = g["cases"][0]["id"]
+        usd = os.path.join(args.library, g["usd"])
+        parts = {}
+        for part in g["parts"]["imp1"]:
+            n = len(z[f"{cid}/imp1/{part}/p/truth"])
+            P, Fp = read_part(usd, part, n)
+            if P is not None:
+                parts[part] = (P, Fp)
+        if "blade" not in parts:
+            continue
+        fc = PI.BladeFrame(parts["blade"][0], args.blades)
+        rb, xb, _ = fc.coords(parts["blade"][0])
+        passage = cKDTree(np.c_[rb, xb])          # the blade's side-view footprint = the passage
+        msg = []
+        for part, (P, Fp) in parts.items():
+            if part == "shroud":                  # it continues as the diffuser front wall: leave it out
+                continue
+            Pm, frac, shift = morph_part(P, Fp, part, S, SN, trees, fc, fc.R2, passage)
+            out[f"{g['key']}/{part}"] = Pm
+            msg.append(f"{part} {100 * frac:.0f}% matched (median move {100 * shift:.1f}% of tip radius)")
+        print(f"  {g['label']}: " + ", ".join(msg))
+    np.savez_compressed(os.path.join(args.library, "morph_maps.npz"), **out)
+    print(f"\nWrote morph_maps.npz in {args.library}\n>>> Rerun surrogate_panel.py: View -> 'Flow on .jt shape'")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
+"""
+Morph the CFD flow surfaces onto the shape of the .jt impeller.
+
+The flow surfaces (blade, hub, inside of the cover) stay complete and fully coloured; each point
+is only nudged (about 2 % of the tip radius) onto the nearest .jt face that runs parallel to it and,
+for blades, lies on the same blade side. Points with no matching .jt face (e.g. the diffuser past
+the impeller exit) stay put, with a smooth blend in between. The result sits a hair outside the
+metal, on the flow side, so metal and colours do not flicker.
+
+  python morph_flow.py library_t40_pred T40_rev00_hoops.usd
+  (needs T40_rev00_hoops_fit.json; run paint_impeller.py once too, the panel uses its metal mesh)
+
+Writes  morph_maps.npz  into the library. surrogate_panel.py -> View: "Flow on .jt shape".
+"""
+import argparse
+import json
+import os
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fit_impeller as FI    # noqa: E402
+import paint_impeller as PI  # noqa: E402
+
+
+def read_part(usd_path, part, n_values):
+    """Points and triangles (first n_values points) of one flow surface of Sector_00."""
+    from pxr import Usd, UsdGeom
+    st = Usd.Stage.Open(usd_path)
+    prim = st.GetPrimAtPath(f"/Wheel/Imp1/Sector_00/{part}")
+    if not prim:
+        return None, None
+    mesh = UsdGeom.Mesh(prim)
+    P = np.asarray(mesh.GetPointsAttr().Get(), dtype=np.float64)[:n_values]
+    F = np.asarray(mesh.GetFaceVertexIndicesAttr().Get(), dtype=np.int64).reshape(-1, 3)
+    return P, F[(F < n_values).all(axis=1)]
+
+
+def pca_normals(P, k=12):
+    """Surface direction at each point, sign-free (works whatever the triangle winding)."""
+    from scipy.spatial import cKDTree
+    _, nb = cKDTree(P).query(P, k=min(k, len(P)), workers=-1)
+    Q = P[nb] - P[nb].mean(1, keepdims=True)
+    C = np.einsum("nki,nkj->nij", Q, Q)
+    return np.linalg.eigh(C)[1][:, :, 0]
+
+
+def sample_with_normals(V, F, n, rng):
+    A = np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]])
+    area = 0.5 * np.linalg.norm(A, axis=1)
+    k = rng.choice(len(F), size=n, p=area / area.sum())
+    u, v = rng.random(n), rng.random(n)
+    f = u + v > 1
+    u[f], v[f] = 1 - u[f], 1 - v[f]
+    a, b, c = V[F[k, 0]], V[F[k, 1]], V[F[k, 2]]
+    S = a + u[:, None] * (b - a) + v[:, None] * (c - a)
+    Nn = A[k] / np.maximum(np.linalg.norm(A[k], axis=1, keepdims=True), 1e-18)
+    return S, Nn
+
+
+def smooth_field(D, F, n, fixed, iters):
+    """Spread displacement over the mesh: 'fixed' points keep theirs, the others take the
+    average of their neighbours (smooth fade into the unmatched regions)."""
+    src, dst, start = PI._neighbours(F, n)
+    deg = np.maximum(np.diff(start), 1)[:, None]
+    for _ in range(iters):
+        avg = np.zeros_like(D)
+        np.add.at(avg, src, D[dst])
+        avg /= deg
+        D = np.where(fixed[:, None], D, avg)
+    return D
+
+
 def morph_part(P, F, part, S, SN, trees, fc, R2, k=24, max_d=0.05, eps=0.003):
     """New positions for the points P of one CFD surface (library frame).
     trees: {side: (cKDTree, sample ids)} for blades (+1/-1, search only the same blade side),
