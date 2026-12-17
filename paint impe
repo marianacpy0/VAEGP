@@ -116,6 +116,339 @@ def facing_side(P, Nrm, phi, near_blade):
     return conv * s
 
 
+def _neighbours(F, n):
+    """Vertex adjacency (CSR) from triangles."""
+    e = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
+    e = np.unique(np.sort(e, axis=1), axis=0)
+    src = np.concatenate([e[:, 0], e[:, 1]])
+    dst = np.concatenate([e[:, 1], e[:, 0]])
+    o = np.argsort(src, kind="stable")
+    src, dst = src[o], dst[o]
+    start = np.searchsorted(src, np.arange(n + 1))
+    return src, dst, start
+
+
+def build_map(cfd_parts, jt_V, jt_blade_samples, nb, near_blade=0.08, tol=0.05, k=4,
+              cfd_blade_normals=None, jt_normals=None, jt_F=None):
+    """cfd_parts: {"blade", "hub", ("shroud")}: one passage, shaft = x (any scale).
+    jt_V: .jt vertices in the same orientation (shaft = x, same front/back).
+    Returns per .jt vertex: code (-1 metal, 0 blade, 1 hub, 2 shroud), idx (n,k) and w (n,k):
+    the colour is the weighted mix of k values of that CFD surface (smooth, no speckle)."""
+    from scipy.spatial import cKDTree
+    fc = BladeFrame(cfd_parts["blade"], nb)
+    fj = BladeFrame(jt_blade_samples, nb)
+    a = 0.065                                           # how far one pitch counts vs. radius units
+    n = len(jt_V)
+    code = np.full(n, -1, dtype=np.int8)
+    idx = np.zeros((n, k), dtype=np.int64)
+    w = np.zeros((n, k), dtype=np.float32)
+
+    def weights(d):
+        ww = 1.0 / np.maximum(d, 1e-6)
+        return (ww / ww.sum(1, keepdims=True)).astype(np.float32)
+
+    rj, xj, pj = fj.coords(jt_V)
+    # 1) blade faces, pressure / suction side kept apart
+    rb, xb, pb = fc.coords(cfd_parts["blade"])
+    side_c, side_j = np.sign(pb), np.sign(pj)
+    on_blade = np.abs(pj) < near_blade
+    if cfd_blade_normals is not None and jt_normals is not None:   # more reliable: surface facing
+        side_c = facing_side(cfd_parts["blade"], cfd_blade_normals, pb, near_blade)
+        side_j = facing_side(jt_V, jt_normals, pj, near_blade)
+        th = np.arctan2(jt_V[:, 2], jt_V[:, 1])
+        tang = np.abs(-jt_normals[:, 1] * np.sin(th) + jt_normals[:, 2] * np.cos(th))
+        tang /= np.maximum(np.linalg.norm(jt_normals, axis=1), 1e-12)
+        on_blade |= (tang > 0.7) & (np.abs(pj) < 0.25)     # faces sideways around the shaft: a blade face
+    for side in (-1, 1):
+        cb = np.flatnonzero(side_c == side)
+        q = np.flatnonzero(on_blade & (side_j == side))
+        if len(cb) >= k and len(q):
+            d, kk = cKDTree(np.c_[rb[cb], xb[cb]]).query(np.c_[rj[q], xj[q]], k=k, workers=-1)
+            ok = d[:, 0] < tol
+            code[q[ok]], idx[q[ok]], w[q[ok]] = 0, cb[kk[ok]], weights(d[ok])
+    # 2) passage walls (hub, and shroud = inside of the cover): radius, axial and pitch position
+    walls = [(c_, p) for c_, p in ((1, "hub"), (2, "shroud")) if p in cfd_parts and len(cfd_parts[p]) >= k]
+    if walls:
+        feats, labels, local = [], [], []
+        for c_, p in walls:
+            r_, x_, p_ = fc.coords(cfd_parts[p])
+            feats.append(np.c_[r_, x_, a * np.cos(2 * np.pi * p_), a * np.sin(2 * np.pi * p_)])
+            labels.append(np.full(len(r_), c_, dtype=np.int8))
+            local.append(np.arange(len(r_)))
+        feats, labels, local = np.concatenate(feats), np.concatenate(labels), np.concatenate(local)
+        q = np.flatnonzero(code < 0)
+        fq = np.c_[rj[q], xj[q], a * np.cos(2 * np.pi * pj[q]), a * np.sin(2 * np.pi * pj[q])]
+        d, kk = cKDTree(feats).query(fq, k=k, workers=-1)
+        ok = d[:, 0] < tol
+        q, d, kk = q[ok], d[ok], kk[ok]
+        cls = labels[kk[:, 0]]                       # surface of the nearest point
+        same = labels[kk] == cls[:, None]            # blend only values from that same surface
+        ww = np.where(same, 1.0 / np.maximum(d, 1e-6), 0.0)
+        ww = (ww / ww.sum(1, keepdims=True)).astype(np.float32)
+        code[q], idx[q], w[q] = cls, np.where(same, local[kk], local[kk[:, :1]]), ww
+    # 3) clean-up on the .jt mesh: drop isolated painted dots, fill small holes
+    if jt_F is not None:
+        src, dst, start = _neighbours(jt_F, n)
+        deg = np.maximum(np.diff(start), 1)
+        for _ in range(3):
+            painted = code >= 0
+            frac = np.bincount(src, weights=painted[dst].astype(float), minlength=n) / deg
+            code[painted & (frac < 0.25)] = -1                  # speckle
+            painted = code >= 0
+            hole = np.flatnonzero(~painted & (frac > 0.6))
+            if len(hole):                                        # copy from a painted neighbour
+                for v in hole:
+                    nbrs = dst[start[v]:start[v + 1]]
+                    p = nbrs[code[nbrs] >= 0]
+                    if len(p):
+                        code[v], idx[v], w[v] = code[p[0]], idx[p[0]], w[p[0]]
+    return code, idx, w, fc, fj
+
+
+# ---------------------------------------------------------------- USD I/O (venv, usd-core)
+def read_part(usd_path, part, n_values):
+    """Points and vertex normals of one flow surface of the wheel (first n_values points:
+    flat builds store each surface twice, front + back copy)."""
+    from pxr import Usd, UsdGeom
+    st = Usd.Stage.Open(usd_path)
+    prim = st.GetPrimAtPath(f"/Wheel/Imp1/Sector_00/{part}")
+    if not prim:
+        return None, None
+    mesh = UsdGeom.Mesh(prim)
+    P = np.asarray(mesh.GetPointsAttr().Get(), dtype=np.float64)[:n_values]
+    idx = np.asarray(mesh.GetFaceVertexIndicesAttr().Get(), dtype=np.int64).reshape(-1, 3)
+    idx = idx[(idx < n_values).all(axis=1)]
+    return P, vertex_normals(P, idx)
+
+
+def write_painted(path, V, F, N, rgb):
+    from pxr import Gf, Sdf, Usd, UsdGeom, UsdShade, Vt
+    if os.path.exists(path):
+        os.remove(path)
+    st = Usd.Stage.CreateNew(path)
+    UsdGeom.SetStageUpAxis(st, UsdGeom.Tokens.z)
+    root = UsdGeom.Xform.Define(st, "/Painted")
+    st.SetDefaultPrim(root.GetPrim())
+    m = UsdGeom.Mesh.Define(st, "/Painted/Impeller")
+    m.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(V, dtype=np.float32)))
+    m.CreateFaceVertexCountsAttr(Vt.IntArray.FromNumpy(np.full(len(F), 3, dtype=np.int32)))
+    m.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(np.ascontiguousarray(F.ravel(), dtype=np.int32)))
+    m.CreateNormalsAttr(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(N, dtype=np.float32)))
+    m.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
+    m.CreateSubdivisionSchemeAttr("none")
+    m.CreateDoubleSidedAttr(True)
+    m.CreateDisplayColorPrimvar(UsdGeom.Tokens.vertex).Set(
+        Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(rgb, dtype=np.float32)))
+    lo, hi = V.min(0), V.max(0)
+    m.CreateExtentAttr(Vt.Vec3fArray([Gf.Vec3f(*map(float, lo)), Gf.Vec3f(*map(float, hi))]))
+    # No custom material on purpose: Isaac Sim's default material shows displayColor directly
+    # (a primvar-reader material renders black in this setup).
+    st.GetRootLayer().Save()
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("library", help="library folder (index.json, geoms/...)")
+    ap.add_argument("jt_usd")
+    ap.add_argument("--fit", help="fit json (default: <jt>_fit.json)")
+    ap.add_argument("--blades", type=int, default=NB_DEFAULT)
+    ap.add_argument("--subdiv", type=int, default=2, help="mesh refinement levels for smooth colours (default 2)")
+    args = ap.parse_args(argv)
+
+    fit_path = args.fit or os.path.splitext(args.jt_usd)[0] + "_fit.json"
+    with open(fit_path) as f:
+        fit = json.load(f)
+    with open(os.path.join(args.library, "index.json")) as f:
+        index = json.load(f)
+
+    # .jt into the library frame (shaft = x, same front/back and size as the flow wheel)
+    R = np.asarray(fit["matrix"], dtype=np.float64)
+    c = np.asarray(fit["center"], dtype=np.float64)
+    T = np.asarray(fit.get("translate", [fit["translate_x"], 0.0, 0.0]), dtype=np.float64)
+    to_lib = lambda P: ((P - c) * fit["scale"]) @ R.T + T
+    V, F = FI.load_jt_mesh(args.jt_usd)
+    print(f".jt mesh: {len(V):,} corners, {len(F):,} triangles")
+    V, F = subdivide(V, F, args.subdiv)
+    print(f"refined for smooth colours: {len(V):,} corners, {len(F):,} triangles")
+    VL = to_lib(V)
+    N = vertex_normals(VL, F)
+    S = to_lib(FI.sample_triangles(*FI.load_jt_mesh(args.jt_usd), 400_000, np.random.default_rng(0)))
+    jt_blade = S[FI.blade_points(S, args.blades)]
+    print(f".jt blade points found: {len(jt_blade):,}")
+
+    maps = {}
+    first_rgb = None
+    for g in index["geometries"]:
+        z = np.load(os.path.join(args.library, g["fields"]))
+        cid = g["cases"][0]["id"]
+        parts, normals = {}, {}
+        for part in g["parts"]["imp1"]:
+            n = len(z[f"{cid}/imp1/{part}/p/truth"])
+            P, Nn = read_part(os.path.join(args.library, g["usd"]), part, n)
+            if P is not None:
+                parts[part], normals[part] = P, Nn
+        if "blade" not in parts:
+            print(f"  {g['label']}: no blade surface in the library, skipped")
+            continue
+        code, idx, wts, fc, fj = build_map(parts, VL, jt_blade, args.blades,
+                                           cfd_blade_normals=normals["blade"], jt_normals=N, jt_F=F)
+        maps[f"{g['key']}/code"] = code
+        maps[f"{g['key']}/idx"] = idx.astype(np.int32)
+        maps[f"{g['key']}/w"] = wts.astype(np.float16)
+        cov = {k: float(np.mean(code == v)) for k, v in (("blade", 0), ("hub", 1), ("shroud", 2), ("none", -1))}
+        print(f"  {g['label']}: painted {100 * cov['blade']:.0f}% blade, {100 * cov['hub']:.0f}% hub, "
+              f"{100 * cov['shroud']:.0f}% shroud, {100 * cov['none']:.0f}% left metal   "
+              f"(exit radius CFD {fc.R2:.3g} vs .jt {fj.R2:.3g})")
+        if "shroud" not in parts:
+            print("    (no shroud in this library: the inside of the cover stays metal. "
+                  "Rebuild the library with --surfaces blade,hub,shroud to paint it)")
+        if first_rgb is None:                     # initial colours: pressure, CFD, viridis
+            import matplotlib
+            vals = {p: z[f"{cid}/imp1/{p}/p/truth"] for p in parts}
+            lo, hi = g["cases"][0]["clim"]["p"]["value"]
+            rgb = np.full((len(VL), 3), 0.35, dtype=np.float32)
+            for k, p in ((0, "blade"), (1, "hub"), (2, "shroud")):
+                if p in vals:
+                    sel = code == k
+                    t = np.clip(((vals[p][idx[sel]] * wts[sel]).sum(1) - lo) / max(hi - lo, 1e-12), 0, 1)
+                    cc = matplotlib.colormaps["viridis"](t)[:, :3]
+                    rgb[sel] = np.where(cc <= 0.04045, cc / 12.92, ((cc + 0.055) / 1.055) ** 2.4)
+            first_rgb = rgb
+    if not maps:
+        sys.exit("Nothing painted.")
+    np.savez_compressed(os.path.join(args.library, "painted_maps.npz"), **maps)
+    write_painted(os.path.join(args.library, "painted_impeller.usdc"), VL, F, N, first_rgb)
+    print(f"\nWrote painted_impeller.usdc and painted_maps.npz in {args.library}")
+    print(">>> Rerun surrogate_panel.py: View -> 'Painted impeller'")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
+"""
+Paint the flow onto the metal impeller (.jt) itself, so the real 3D part shows the contours.
+
+The .jt and the CFD impeller are similar but not identical, so the flow is NOT placed by position
+in space. Every point is described relative to its OWN blades instead:
+  radius     0..1 (exit radius = 1)
+  axial      0..1 (blade leading edge -> blade exit)
+  pitch      0..1 from one blade to the next  (+ which blade side: pressure / suction)
+and each point of the .jt takes the flow value from the CFD point with the same description.
+Parts that touch no flow in the CFD (back face, bore, cover...) stay metal grey.
+
+  python paint_impeller.py library_t40_pred T40_rev00_hoops.usd
+  (needs T40_rev00_hoops_fit.json from fit_impeller.py, only for front/back and the shaft)
+
+Writes into the library folder:  painted_impeller.usdc  +  painted_maps.npz
+surrogate_panel.py then shows it (View: painted impeller) and recolors it with the sliders.
+"""
+import argparse
+import json
+import os
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fit_impeller as FI  # noqa: E402
+
+NB_DEFAULT = 15
+
+
+# ---------------------------------------------------------------- geometry helpers
+def subdivide(V, F, levels=1):
+    """Split every triangle into 4 (midpoints shared between neighbours). Shape unchanged,
+    but more vertices -> smoother colours on a coarse CAD mesh."""
+    for _ in range(levels):
+        e = np.sort(np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]), axis=1)
+        key = e[:, 0] * (len(V) + 1) + e[:, 1]
+        uk, inv = np.unique(key, return_inverse=True)
+        ue = np.stack([uk // (len(V) + 1), uk % (len(V) + 1)], axis=1)
+        mid = 0.5 * (V[ue[:, 0]] + V[ue[:, 1]])
+        m = inv.reshape(3, -1).T + len(V)          # midpoint ids of edges (01, 12, 20)
+        a, b, c = F[:, 0], F[:, 1], F[:, 2]
+        m01, m12, m20 = m[:, 0], m[:, 1], m[:, 2]
+        F = np.concatenate([np.c_[a, m01, m20], np.c_[m01, b, m12], np.c_[m20, m12, c], np.c_[m01, m12, m20]])
+        V = np.concatenate([V, mid])
+    return V, F
+
+
+def vertex_normals(V, F):
+    fn = np.cross(V[F[:, 1]] - V[F[:, 0]], V[F[:, 2]] - V[F[:, 0]])
+    n = np.zeros_like(V)
+    for k in range(3):
+        np.add.at(n, F[:, k], fn)
+    return n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-18)
+
+
+# ---------------------------------------------------------------- blade-relative coordinates
+class BladeFrame:
+    """radius, axial and pitch position relative to one impeller's own blades (shaft = x)."""
+
+    def __init__(self, blade_pts, nb, grid=96):
+        x, r, th = blade_pts[:, 0], np.hypot(blade_pts[:, 1], blade_pts[:, 2]), \
+            np.arctan2(blade_pts[:, 2], blade_pts[:, 1])
+        self.nb = nb
+        self.R2 = float(np.percentile(r, 99.5))
+        exit_ = r > np.percentile(r, 97)
+        self.x_exit = float(np.median(x[exit_]))
+        # leading edge = the blade end farthest from the exit along the shaft
+        far = x[np.argmax(np.abs(x - self.x_exit))]
+        self.L = float(far - self.x_exit) or 1.0
+        self.grid = grid
+        rho, xi = self._rx(x, r)
+        gi, gj = self._fcell(rho, xi)
+        i, j = np.clip(np.round(gi).astype(int), 0, grid - 1), np.clip(np.round(gj).astype(int), 0, grid - 1)
+        acc = np.zeros((grid, grid), complex)
+        np.add.at(acc, (i, j), np.exp(1j * nb * th))
+        have = np.abs(acc) > 0
+        from scipy import ndimage
+        _, (ii, jj) = ndimage.distance_transform_edt(~have, return_indices=True)
+        acc = acc[ii, jj]                               # fill empty cells from the nearest blade cell
+        self.field = acc / np.maximum(np.abs(acc), 1e-12)   # unit vectors: blade angle x nb, per cell
+
+    def _rx(self, x, r):
+        x_le = self.x_exit + self.L                      # leading-edge axial position
+        return r / self.R2, (x - x_le) / (self.x_exit - x_le)   # rho, xi (0 = leading edge, 1 = exit)
+
+    def _fcell(self, rho, xi):
+        g = self.grid
+        return (rho + 0.05) / 1.15 * (g - 1), (xi + 0.15) / 1.3 * (g - 1)
+
+    def coords(self, P):
+        """-> rho (radius / exit radius), xi (0 = leading edge, 1 = exit), pitch fraction in [-0.5, 0.5)."""
+        x, r, th = P[:, 0], np.hypot(P[:, 1], P[:, 2]), np.arctan2(P[:, 2], P[:, 1])
+        rho, xi = self._rx(x, r)
+        gi, gj = self._fcell(rho, xi)
+        g = self.grid
+        gi, gj = np.clip(gi, 0, g - 1.001), np.clip(gj, 0, g - 1.001)
+        i0, j0 = gi.astype(int), gj.astype(int)
+        fi, fj = gi - i0, gj - j0
+        F = self.field                                  # smooth blade angle: bilinear between cells
+        z = (F[i0, j0] * (1 - fi) * (1 - fj) + F[i0 + 1, j0] * fi * (1 - fj)
+             + F[i0, j0 + 1] * (1 - fi) * fj + F[i0 + 1, j0 + 1] * fi * fj)
+        camber = np.angle(z) / self.nb
+        d = (th - camber) * self.nb / (2 * np.pi)
+        phi = d - np.floor(d + 0.5)                     # signed distance from the blade, in pitches
+        return rho, xi, phi
+
+
+def facing_side(P, Nrm, phi, near_blade):
+    """Blade side from which way the surface faces around the shaft (+1 / -1), with the sign
+    convention calibrated against the pitch-based side (normals may point in or out)."""
+    th = np.arctan2(P[:, 2], P[:, 1])
+    s = np.sign(-Nrm[:, 1] * np.sin(th) + Nrm[:, 2] * np.cos(th))
+    near = np.abs(phi) < near_blade
+    conv = np.sign(np.sum(s[near] * np.sign(phi[near]))) or 1.0
+    return conv * s
+
+
 def build_map(cfd_parts, jt_V, jt_blade_samples, nb, near_blade=0.08, tol=0.035,
               cfd_blade_normals=None, jt_normals=None):
     """cfd_parts: {"blade": (n,3), "hub": (m,3)} one passage, shaft = x (any scale).
