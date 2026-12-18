@@ -7,6 +7,495 @@ library.usda is never changed. To change something: edit the settings below and 
 
    0   - 14.5 s  tour of the metal impeller: 3/4 front -> its rim -> closer to the eye
   14.5 - 16.5    settles straight in front
+  16.5 - 21.5    SCAN: a glowing ring opens from the eye outwards. Outside it: the metal part.
+                 Inside it: the predicted flow. The two are never on top of each other.
+  21.5 - 28      the flow wheel tilts gently to show its blades, returns to the front, holds
+"""
+import json
+import math
+import os
+
+import numpy as np
+from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdShade, Vt
+
+# ======================================================================= settings
+LIB = r"C:\Users\castmar16\OneDrive - Baker Hughes\centrifugal compressor\library_t40_pred"
+GEOMETRY = "Geometry A"      # label as shown in the panel
+QUANTITY = "p"               # p, T, speed
+SOURCE = "pred"              # pred = MGN prediction, truth = CFD
+METAL_FRONT = "auto"         # auto = find the eye by itself;  "+x" / "-x" = force it
+BRIGHTNESS = 0.5             # too white: 0.3      too dark: 0.8
+BACKGROUND = (0.03, 0.04, 0.055)
+METAL_COLOUR = (0.42, 0.43, 0.45)
+RING_COLOUR = (0.35, 0.85, 1.0)
+RING_GLOW = 6.0              # 0 = no glowing ring
+
+FPS = 24
+T_X0, T_X1 = 16.5, 21.5      # the scan: starts at the eye, ends past the outer edge
+T_END = 28.0
+TILT = (24, 14)              # gentle tilt of the flow wheel afterwards (side, up); (0, 0) = none
+
+# camera tour: time, angle to the side (deg), angle up (deg), distance (x impeller radius)
+# 0 / 0 = straight in front. Stays well below 90 deg, so the back is never shown.
+TOUR = [(0.0, -50, 20, 6.0),
+        (4.0, -32, 26, 5.2),
+        (8.0, 68, 12, 4.9),
+        (11.0, 34, 20, 3.9),
+        (14.0, 10, 8, 3.5),
+        (16.5, 0, 0, 5.0)]
+END_DISTANCE = 4.6           # x flow wheel radius
+# ================================================================================
+
+F = lambda t: int(round(t * FPS))
+
+
+def ease(u):
+    u = min(max(u, 0.0), 1.0)
+    return u * u * u * (u * (6 * u - 15) + 10)
+
+
+def smooth_path(keys, t):
+    """Smooth curve through the keys with no overshoot (monotone cubic)."""
+    k = np.asarray(keys, float)
+    x, y = k[:, 0], k[:, 1:]
+    h = np.diff(x)
+    d = np.diff(y, axis=0) / h[:, None]
+    m = np.zeros_like(y)                                   # starts and ends at rest
+    for i in range(1, len(x) - 1):
+        a, b = d[i - 1], d[i]
+        w1, w2 = 2 * h[i] + h[i - 1], h[i] + 2 * h[i - 1]
+        same = a * b > 0
+        m[i][same] = (w1 + w2) / (w1 / a[same] + w2 / b[same])
+    t = min(max(t, x[0]), x[-1])
+    i = min(int(np.searchsorted(x, t, side="right")) - 1, len(x) - 2)
+    u = (t - x[i]) / h[i]
+    return ((1 + 2 * u) * (1 - u) ** 2 * y[i] + u * (1 - u) ** 2 * h[i] * m[i]
+            + u * u * (3 - 2 * u) * y[i + 1] + u * u * (u - 1) * h[i] * m[i + 1])
+
+
+def meshes(stage, skip=()):
+    """-> [(prim, world points, triangles)]"""
+    out = []
+    for prim in stage.Traverse():
+        if not prim.IsA(UsdGeom.Mesh) or prim.GetName() in skip:
+            continue
+        m = UsdGeom.Mesh(prim)
+        pts = m.GetPointsAttr().Get()
+        if pts is None or len(pts) == 0:
+            continue
+        pts = np.asarray(pts, float)
+        M = np.array(UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(Usd.TimeCode.Default()), float)
+        cnt = np.asarray(m.GetFaceVertexCountsAttr().Get())
+        idx = np.asarray(m.GetFaceVertexIndicesAttr().Get())
+        first = np.concatenate([[0], np.cumsum(cnt)[:-1]])
+        tri = [np.stack([idx[first[cnt > j]], idx[first[cnt > j] + j - 1], idx[first[cnt > j] + j]], 1)
+               for j in range(2, int(cnt.max()))]
+        out.append((prim, pts @ M[:3, :3] + M[3, :3], np.concatenate(tri)))
+    return out
+
+
+def box(parts):
+    lo = np.min([p.min(0) for _, p, _ in parts], 0)
+    hi = np.max([p.max(0) for _, p, _ in parts], 0)
+    return lo, hi
+
+
+def roughness_from(parts, centre, R, side):
+    """How uneven the part looks around the shaft, seen from +x (side=1) or -x (side=-1).
+    Seen into the eye: blades and gaps alternate -> large.  The back is a plain disc -> small."""
+    rng = np.random.default_rng(0)
+    A = np.concatenate([p[t[:, 0]] for _, p, t in parts])
+    B = np.concatenate([p[t[:, 1]] for _, p, t in parts])
+    C = np.concatenate([p[t[:, 2]] for _, p, t in parts])
+    area = np.linalg.norm(np.cross(B - A, C - A), axis=1)
+    pick = rng.choice(len(A), 1_500_000, p=area / area.sum())
+    u, v = rng.random(len(pick)), rng.random(len(pick))
+    flip = u + v > 1
+    u[flip], v[flip] = 1 - u[flip], 1 - v[flip]
+    P = A[pick] + u[:, None] * (B - A)[pick] + v[:, None] * (C - A)[pick] - centre
+    r, th = np.hypot(P[:, 1], P[:, 2]) / R, np.arctan2(P[:, 2], P[:, 1])
+    nr, nt = 24, 240
+    keep = (r > 0.2) & (r < 0.95)
+    ir = ((r[keep] - 0.2) / 0.75 * nr).astype(int)
+    it = ((th[keep] + np.pi) / (2 * np.pi) * nt).astype(int) % nt
+    depth = np.full((nr, nt), -np.inf)
+    np.maximum.at(depth, (ir, it), side * P[keep, 0] / R)
+    depth[~np.isfinite(depth)] = np.nan
+    return float(np.nanmean(np.nanstd(depth, axis=1)))
+
+
+def colours_of(index, g, lib):
+    """Colours exactly as the panel computes them (same limits for all geometries)."""
+    z = np.load(os.path.join(lib, g["fields"]))
+    case = g["cases"][0]
+    lim = [c["clim"][QUANTITY]["value"] for gg in index["geometries"] for c in gg["cases"]]
+    lo, hi = min(a[0] for a in lim), max(a[1] for a in lim)
+    lut = None
+    try:
+        lut = np.asarray(index["luts"]["viridis"], np.float32)
+        lut = lut / 255.0 if lut.max() > 1.5 else lut
+        assert lut.ndim == 2 and lut.shape[1] >= 3
+        lut = lut[:, :3]
+    except Exception:
+        a = np.array([[68, 1, 84], [72, 40, 120], [62, 74, 137], [49, 104, 142], [38, 130, 142], [31, 158, 137],
+                      [53, 183, 121], [110, 206, 88], [181, 222, 43], [253, 231, 37]]) / 255.0
+        s = np.linspace(0, 1, len(a))
+        lut = np.stack([np.interp(np.linspace(0, 1, 256), s, a[:, i]) for i in range(3)], 1).astype(np.float32)
+    src = SOURCE if index.get("has_pred", True) else "truth"
+    out = {}
+    for part in g["parts"]["imp1"]:
+        if part == "shroud":
+            continue
+        v = z[f"{case['id']}/imp1/{part}/{QUANTITY}/{src}"].astype(float)
+        k = np.clip(np.round((v - lo) / max(hi - lo, 1e-12) * (len(lut) - 1)), 0, len(lut) - 1)
+        out[part] = np.ascontiguousarray(lut[k.astype(int)], dtype=np.float32)
+    return out, src
+
+
+def find_library():
+    tries = [LIB]
+    try:
+        import omni.usd
+        url = (omni.usd.get_context().get_stage_url() or "").replace("file:///", "").replace("file:/", "")
+        tries.append(os.path.dirname(url))
+    except Exception:
+        pass
+    for p in tries:
+        if p and os.path.exists(os.path.join(p, "index.json")) \
+                and os.path.exists(os.path.join(p, "painted_impeller.usdc")):
+            return os.path.abspath(p)
+    raise RuntimeError("Library folder not found. Set LIB at the top to the folder that holds index.json and "
+                       f"painted_impeller.usdc. Tried: {tries}")
+
+
+def build(lib):
+    index = json.load(open(os.path.join(lib, "index.json")))
+    labels = [g["label"] for g in index["geometries"]]
+    if GEOMETRY not in labels:
+        raise RuntimeError(f"GEOMETRY must be one of {labels}")
+    g = index["geometries"][labels.index(GEOMETRY)]
+    if QUANTITY not in g["cases"][0]["clim"]:
+        raise RuntimeError(f"QUANTITY must be one of {list(g['cases'][0]['clim'])}")
+    wheel_rel = g["usd"].replace("\\", "/")
+
+    # ---------------------------------------------------------------- measure both parts
+    src_m = Usd.Stage.Open(os.path.join(lib, "painted_impeller.usdc"))
+    src_w = Usd.Stage.Open(os.path.join(lib, wheel_rel))
+    pm, pw = meshes(src_m), meshes(src_w, skip=("shroud",))
+    if not pm or not pw:
+        raise RuntimeError("No meshes found in painted_impeller.usdc or " + wheel_rel)
+    (lo, hi), (wlo, whi) = box(pm), box(pw)
+    c, cw = (lo + hi) / 2, (wlo + whi) / 2
+    R_m, R_f = 0.5 * max((hi - lo)[1:]), 0.5 * max((whi - wlo)[1:])
+    X_m, X_f = 0.5 * (hi - lo)[0], 0.5 * (whi - wlo)[0]
+
+    sign, up = 1.0, np.array([0.0, 0.0, 1.0])              # the side the team's AxialCam looks from
+    root_w = src_w.GetDefaultPrim().GetPath()
+    ax = src_w.GetPrimAtPath(f"{root_w}/Cameras/AxialCam")
+    if ax:
+        A = np.array(UsdGeom.Xformable(ax).ComputeLocalToWorldTransform(Usd.TimeCode.Default()), float)
+        sign = 1.0 if A[3, 0] >= cw[0] else -1.0
+        up = np.eye(3)[1 if abs(A[1, 1]) > abs(A[1, 2]) else 2]
+    front = np.array([sign, 0.0, 0.0])
+    right = np.cross(up, front)
+
+    if METAL_FRONT == "auto":
+        sp, sn = roughness_from(pm, c, R_m, 1), roughness_from(pm, c, R_m, -1)
+        eye = 1.0 if sp > sn else -1.0
+        print(f"[Intro] eye of the metal impeller found on the {'+x' if eye > 0 else '-x'} side "
+              f"(unevenness +x {sp:.3f}, -x {sn:.3f})")
+        if max(sp, sn) < 1.5 * min(sp, sn):
+            print("[Intro] NOT SURE about that: if it opens on the back, set METAL_FRONT to the other side")
+    else:
+        eye = 1.0 if METAL_FRONT.strip().startswith("+") else -1.0
+    flip = eye != sign
+
+    # ---------------------------------------------------------------- new, empty scene
+    path = os.path.join(lib, "intro.usdc")
+    layer = Sdf.Layer.FindOrOpen(path) if os.path.exists(path) else None
+    if layer:
+        layer.Clear()
+    else:
+        layer = Sdf.Layer.CreateNew(path)
+    stage = Usd.Stage.Open(layer)
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.GetStageUpAxis(src_w))
+    UsdGeom.SetStageMetersPerUnit(stage, UsdGeom.GetStageMetersPerUnit(src_w))
+    stage.SetDefaultPrim(UsdGeom.Xform.Define(stage, "/Intro").GetPrim())
+    stage.SetStartTimeCode(0)
+    stage.SetEndTimeCode(F(T_END))
+    stage.SetTimeCodesPerSecond(FPS)
+    stage.SetFramesPerSecond(FPS)
+
+    vec = lambda v: Gf.Vec3d(*[float(x) for x in v])
+    FAR = -up * 2000.0 * R_f                               # parking place, beyond the camera's range
+    f0, f1, n_end = F(T_X0), F(T_X1), F(T_END)
+    after = [(T_X1, 0, 0), (T_X1 + 2.6, *TILT), (T_END - 1.2, 0, 0)]
+
+    # ---------------------------------------------------------------- camera
+    D_front = TOUR[-1][3] * R_m
+    D_end = END_DISTANCE * R_f
+
+    def eye_at(t):
+        if t <= TOUR[-1][0]:
+            az, el, D = smooth_path(TOUR, t)
+            D *= R_m
+        else:
+            az, el = smooth_path(after, t)
+            D = D_front + (D_end - D_front) * ease((t - T_X0) / (T_X1 - T_X0))
+        a, e = math.radians(az), math.radians(el)
+        return D * (math.cos(e) * (math.cos(a) * front + math.sin(a) * right) + math.sin(e) * up)
+
+    cam = UsdGeom.Camera.Define(stage, "/Intro/IntroCam")
+    cam.CreateProjectionAttr(UsdGeom.Tokens.perspective)
+    cam.CreateFocalLengthAttr(24.0)
+    cam.CreateHorizontalApertureAttr(20.955)
+    cam.CreateVerticalApertureAttr(20.955 * 9 / 16)
+    cam.CreateClippingRangeAttr(Gf.Vec2f(float(0.02 * R_m), float(100.0 * R_f)))
+    cam_op = UsdGeom.Xformable(cam).AddTransformOp()
+    for f in range(n_end + 1):
+        e = eye_at(f / FPS)
+        back = e / np.linalg.norm(e)
+        x = np.cross(up, back)
+        x /= np.linalg.norm(x)
+        y = np.cross(back, x)
+        M = np.eye(4)
+        M[0, :3], M[1, :3], M[2, :3], M[3, :3] = x, y, back, c + e
+        cam_op.Set(Gf.Matrix4d(*[float(q) for q in M.ravel()]), Usd.TimeCode(f))
+
+    # ---------------------------------------------------------------- metal: home, then gone
+    metal = UsdGeom.Xform.Define(stage, "/Intro/Metal")
+    move_m = metal.AddTranslateOp(opSuffix="move")
+    move_m.Set(vec([0, 0, 0]), Usd.TimeCode(0))
+    if flip:                                               # turn its eye towards the camera side
+        metal.AddTranslateOp(opSuffix="pivot").Set(vec(c))
+        (metal.AddRotateYOp if up[1] else metal.AddRotateZOp)(opSuffix="turn").Set(180.0)
+        metal.AddTranslateOp(opSuffix="unpivot").Set(vec(-c))
+    stage.DefinePrim("/Intro/Metal/Model").GetReferences().AddReference("./painted_impeller.usdc")
+    mat = UsdShade.Material.Define(stage, "/Intro/Looks/Metal")
+    sh = UsdShade.Shader.Define(stage, "/Intro/Looks/Metal/Surface")
+    sh.CreateIdAttr("UsdPreviewSurface")
+    sh.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*METAL_COLOUR))
+    sh.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(0.6)
+    sh.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.35)
+    mat.CreateSurfaceOutput().ConnectToSource(sh.ConnectableAPI(), "surface")
+    UsdShade.MaterialBindingAPI.Apply(metal.GetPrim()).Bind(mat, UsdShade.Tokens.strongerThanDescendants)
+    # ---------------------------------------------------------------- flow wheel, already in its colours
+    flow = UsdGeom.Xform.Define(stage, "/Intro/Flow")
+    move_f = flow.AddTranslateOp(opSuffix="move")
+    stage.DefinePrim("/Intro/Flow/Model").GetReferences().AddReference("./" + wheel_rel)
+    # USD blends positions between keys, so every jump needs a key on the frame just before it
+    move_f.Set(vec(FAR), Usd.TimeCode(0))
+    move_f.Set(vec(FAR), Usd.TimeCode(f0 - 1))
+    move_f.Set(vec(c - cw), Usd.TimeCode(f0))
+    for sub in ("Lights", "Cameras"):                      # its own lights were the white glare
+        p = stage.GetPrimAtPath(f"/Intro/Flow/Model/{sub}")
+        if p:
+            p.SetActive(False)
+    colour, src = colours_of(index, g, lib)
+    full = {k: Vt.Vec3fArray.FromNumpy(v) for k, v in colour.items()}
+    flow_parts = []
+    for imp in stage.GetPrimAtPath("/Intro/Flow/Model").GetChildren():
+        for sec in [s for s in imp.GetChildren() if s.GetName().startswith("Sector_")]:
+            for part in list(sec.GetChildren()):
+                name = part.GetName()
+                if name == "shroud":
+                    part.SetActive(False)
+                if name not in colour:
+                    continue
+                n = len(UsdGeom.Mesh(part).GetPointsAttr().Get())
+                if n != len(colour[name]):
+                    raise RuntimeError(f"{part.GetPath()}: {n} points but {len(colour[name])} values")
+                UsdGeom.PrimvarsAPI(part).CreatePrimvar("displayColor", Sdf.ValueTypeNames.Color3fArray,
+                                                        UsdGeom.Tokens.vertex).Set(full[name])
+                flow_parts.append(part)
+    if not flow_parts:
+        raise RuntimeError("No Sector_xx/blade or hub found in the flow wheel")
+
+    # ---------------------------------------------------------------- the scan
+    # The ring is a circle on screen, i.e. a cone from the camera. Metal points inside the cone are
+    # pushed out onto it, flow points outside it are pulled in onto it. So the edge is a clean circle,
+    # both parts meet exactly there, and they can never overlap, whatever their shapes are.
+    metal_root = str(src_m.GetDefaultPrim().GetPath())
+    metal_parts = []
+    for prim, _, _ in pm:
+        q = stage.GetPrimAtPath("/Intro/Metal/Model" + str(prim.GetPath())[len(metal_root):])
+        if q:
+            metal_parts.append(q)
+
+    def local_and_world(part):
+        P = np.asarray(UsdGeom.Mesh(part).GetPointsAttr().Get(), float)
+        M = np.array(UsdGeom.Xformable(part).ComputeLocalToWorldTransform(Usd.TimeCode(f0)), float)
+        W = P @ M[:3, :3] + M[3, :3] - c
+        return P, M, W
+
+    def cone(W, D):                                        # size on screen of each point's circle
+        return np.hypot(W @ right, W @ up) / (D - W @ front)
+
+    jobs, shared = [], {}                                  # the 15 sectors normally share one set of points
+    for kind, plist in (("metal", metal_parts), ("flow", flow_parts)):
+        for part in plist:
+            P, M, W = local_and_world(part)
+            key = (kind, part.GetName(), len(P), hash(P.astype(np.float32).tobytes()))
+            if key not in shared:
+                shared[key] = len(jobs)
+                jobs.append((kind, P, M, W, []))
+            jobs[shared[key]][4].append(UsdGeom.Mesh(part).GetPointsAttr())
+    total = sum(len(j[1]) for j in jobs)
+    step = int(min(max(math.ceil(total * 12 * (f1 - f0) / 350e6), 1), 5))     # keep the file below ~350 MB
+    D_at = lambda f: float(np.linalg.norm(eye_at(f / FPS)))
+    k_end = 1.03 * max(cone(j[3], D_end).max() for j in jobs if j[0] == "flow")
+
+    def ring(f):                                           # opening of the cone: soft start, even, soft end
+        u = (f - f0) / (f1 - f0)
+        return k_end * (0.45 * u + 0.55 * ease(u))
+
+    frames = sorted(set(list(range(f0, f1, step)) + [f1]))
+    gone = next(f for f in frames if ring(f) > 1.02 * max(cone(j[3], D_at(f)).max() for j in jobs if j[0] == "metal"))
+    for kind, P, M, W, attrs in jobs:
+        inv = np.linalg.inv(M)
+        a, h, v = W @ front, W @ right, W @ up
+        r = np.hypot(h, v)
+        ch, cv = np.where(r > 1e-9, h / np.maximum(r, 1e-9), 1.0), v / np.maximum(r, 1e-9)
+        for f in frames:
+            if kind == "metal" and f > gone:
+                break
+            edge = ring(f) * (D_at(f) - a)
+            rn = np.maximum(r, edge) if kind == "metal" else np.minimum(r, edge)
+            X = c + a[:, None] * front + (rn * ch)[:, None] * right + (rn * cv)[:, None] * up
+            Q = P if (f == f1 and kind == "flow") else X @ inv[:3, :3] + inv[3, :3]
+            arr = Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(Q, dtype=np.float32))
+            for at in attrs:
+                at.Set(arr, Usd.TimeCode(f))
+    move_m.Set(vec([0, 0, 0]), Usd.TimeCode(gone))
+    move_m.Set(vec(FAR), Usd.TimeCode(gone + 1))
+
+    if RING_GLOW > 0:                                      # the glowing ring, just in front of both
+        na, nb = 180, 10
+        ta, tb = np.meshgrid(np.arange(na) * 2 * np.pi / na, np.arange(nb) * 2 * np.pi / nb, indexing="ij")
+        i, j = np.meshgrid(np.arange(na), np.arange(nb), indexing="ij")
+        i2, j2 = (i + 1) % na, (j + 1) % nb
+        quads = np.stack([i * nb + j, i2 * nb + j, i2 * nb + j2, i * nb + j2], 2).reshape(-1, 4)
+        rm = UsdGeom.Mesh.Define(stage, "/Intro/Ring")
+        rm.CreateFaceVertexCountsAttr(Vt.IntArray.FromNumpy(np.full(len(quads), 4, np.int32)))
+        rm.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(np.ascontiguousarray(quads.ravel(), dtype=np.int32)))
+        rm.CreateSubdivisionSchemeAttr("none")
+        rpts = rm.CreatePointsAttr()
+        x_ring = max(X_m, X_f) * 1.05
+        for f in range(f0, f1 + 1):
+            u = (f - f0) / (f1 - f0)
+            tube = 0.011 * R_m * min(1.0, u / 0.08, (1 - u) / 0.12) + 1e-5 * R_m
+            rad = ring(f) * (D_at(f) - x_ring) + tube * np.cos(tb)
+            X = (c + (x_ring + tube * np.sin(tb))[..., None] * front + (rad * np.cos(ta))[..., None] * right
+                 + (rad * np.sin(ta))[..., None] * up)
+            rpts.Set(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(X.reshape(-1, 3), dtype=np.float32)), Usd.TimeCode(f))
+        rmove = UsdGeom.Xformable(rm).AddTranslateOp(opSuffix="move")
+        for f, home in ((0, 0), (f0 - 1, 0), (f0, 1), (f1, 1), (f1 + 1, 0)):
+            rmove.Set(vec([0, 0, 0] if home else FAR), Usd.TimeCode(f))
+        rmat = UsdShade.Material.Define(stage, "/Intro/Looks/Ring")
+        rs = UsdShade.Shader.Define(stage, "/Intro/Looks/Ring/Surface")
+        rs.CreateIdAttr("UsdPreviewSurface")
+        rs.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*RING_COLOUR))
+        rs.CreateInput("emissiveColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*[q * RING_GLOW for q in RING_COLOUR]))
+        rmat.CreateSurfaceOutput().ConnectToSource(rs.ConnectableAPI(), "surface")
+        UsdShade.MaterialBindingAPI.Apply(rm.GetPrim()).Bind(rmat)
+
+    # ---------------------------------------------------------------- lights that never show up in the picture
+    for name, frm, power in (("Key", front + 0.7 * up - 0.6 * right, 1600), ("Fill", front + 0.1 * up + 1.0 * right, 600),
+                             ("Rim", 0.15 * front + 1.0 * up + 0.5 * right, 1200)):
+        lt = UsdLux.DistantLight.Define(stage, f"/Intro/Lights/{name}")
+        lt.CreateIntensityAttr(float(power * BRIGHTNESS))
+        lt.CreateAngleAttr(3.0)
+        b = frm / np.linalg.norm(frm)
+        x = np.cross(up, b)
+        x /= np.linalg.norm(x)
+        M = np.eye(4)
+        M[0, :3], M[1, :3], M[2, :3] = x, np.cross(b, x), b
+        UsdGeom.Xformable(lt).AddTransformOp().Set(Gf.Matrix4d(*[float(q) for q in M.ravel()]))
+    dome = UsdLux.DomeLight.Define(stage, "/Intro/Lights/Soft")
+    dome.CreateIntensityAttr(float(450 * BRIGHTNESS))
+
+    layer.Save()
+    print(f"[Intro] {os.path.basename(path)}: {n_end + 1} frames ({T_END:.0f} s at {FPS} fps), {g['label']}, "
+          f"{QUANTITY}, {'MGN prediction' if src == 'pred' else 'CFD'}, metal {'turned 180' if flip else 'not turned'}, scan key every {step} frame(s), "
+          f"{os.path.getsize(path) / 1e6:.0f} MB")
+    return path
+
+
+async def show(path):
+    """Open the new scene and set up the viewport."""
+    import carb.settings
+    import omni.kit.app
+    import omni.usd
+    ctx = omni.usd.get_context()
+    await ctx.open_stage_async(path)
+    for _ in range(20):
+        await omni.kit.app.get_app().next_update_async()
+    s = carb.settings.get_settings()
+    s.set("/rtx/background/source/type", 2)                # plain dark background
+    s.set("/rtx/background/source/color", list(BACKGROUND))
+    for k in ("grid", "axis"):
+        s.set(f"/persistent/app/viewport/Viewport/Viewport0/guide/{k}/visible", False)
+    try:
+        import omni.kit.actions.core
+        omni.kit.actions.core.get_action_registry().execute_action(
+            "omni.kit.viewport.menubar.lighting", "set_lighting_mode_stage")
+    except Exception:
+        pass
+    try:
+        from omni.kit.viewport.utility import get_active_viewport
+        get_active_viewport().camera_path = "/Intro/IntroCam"
+    except Exception:
+        print("[Intro] pick the camera yourself: IntroCam")
+    import omni.timeline
+    tl = omni.timeline.get_timeline_interface()
+    tl.set_time_codes_per_second(FPS)
+    tl.set_start_time(0.0)
+    tl.set_end_time(T_END)
+    tl.set_current_time(0.0)
+    print("[Intro] ready: press Play")
+
+
+def main():
+    lib = find_library()
+    ctx = None
+    try:
+        import builtins
+        import omni.usd
+        ctx = omni.usd.get_context()
+        panel = getattr(builtins, "_SURROGATE_PANEL_OBJ", None)
+        if panel is not None:
+            panel.window.visible = False                   # the old panel must not repaint anything
+    except Exception:
+        pass
+    if ctx is not None and os.path.basename(ctx.get_stage_url() or "") == "intro.usdc":
+        ctx.close_stage()                                  # running again: let go of the old scene first
+    path = build(lib)
+    if ctx is not None:
+        import asyncio
+        asyncio.ensure_future(show(path))
+    return path
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+
+
+
+
+
+
+"""
+INTRO VIDEO: metal impeller (.jt) -> flow field.        Isaac Sim, Window > Script Editor.
+
+Just open this file and press Ctrl+Enter. No panel, no other script, nothing to open first.
+It writes a NEW scene, intro.usdc, next to library.usda, opens it and selects the camera.
+library.usda is never changed. To change something: edit the settings below and run again.
+
+   0   - 14.5 s  tour of the metal impeller: 3/4 front -> its rim -> closer to the eye
+  14.5 - 16.5    settles straight in front
   16.5 - 20      the metal dissolves; the flow wheel, waiting hidden BEHIND it, glides forward (grey)
   19   - 22.5    the predicted flow colours sweep around the wheel
   22.5 - 26      hold
