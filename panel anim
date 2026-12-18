@@ -1,0 +1,778 @@
+"""
+PANEL VIDEO: the flow wheel + a clean panel inside the 3D view.      Isaac Sim, Window > Script Editor.
+
+Open this file, press Ctrl+Enter. It writes a new scene, flow_panel.usdc, next to library.usda and opens it.
+library.usda and intro.usdc are never changed. Run it again after editing any setting.
+
+In the view:            design buttons, two geometry sliders, AI / CFD / Compare, colour bar.
+Small control window:   Play demo | Record with panel | Record without panel
+Both recordings have identical timing. They are saved in your Videos folder (SAVE_TO below).
+"""
+import asyncio
+import builtins
+import json
+import math
+import os
+import time
+import traceback
+
+import numpy as np
+from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdShade, Vt
+
+# ======================================================================= settings
+LIB = r"C:\Users\castmar16\OneDrive - Baker Hughes\centrifugal compressor\library_t40_pred"
+QUANTITY = "p"
+TITLE = "AI pressure prediction"
+SUBTITLE = "Change the shape, see the pressure"
+BAR_TITLE = "Pressure"
+NOTE = ""                    # small line at the bottom of the panel, e.g. "Pre-computed results"
+BRIGHTNESS = 0.5             # same as in build_intro.py, so the two clips match
+BACKGROUND = (0.03, 0.04, 0.055)
+END_DISTANCE = 4.6           # same as in build_intro.py
+ASIDE = 0.38                 # how far the wheel moves left to make room for the panel (x wheel radius)
+
+SCAN = 2.4                   # seconds for the ring that changes one design into the next (as in the intro)
+RING_COLOUR = (0.35, 0.85, 1.0)
+RING_GLOW = 6.0              # 0 = no ring
+SWEEP = 1.5                  # seconds for AI <-> CFD to travel once around the wheel
+FLASH = 0.55                 # glow left behind by that sweep (seconds)
+FLASH_COLOUR = (0.55, 0.92, 1.0)
+
+# the demo: time (s), design number (1 = first in the library), what is shown: ai / cfd / split
+DEMO = [(0.0, 1, "ai"), (4.0, 2, "ai"), (8.5, 3, "ai"), (13.0, 4, "ai"), (18.5, 4, "split"), (24.0, 4, "ai")]
+DEMO_END = 28.0
+# camera during the demo: time, angle to the side, angle up (deg). Starts exactly where the intro ends.
+DEMO_CAMERA = [(0.0, 0, 0), (3.0, 0, 0), (9.0, 22, 13), (15.0, -20, 10), (18.5, 0, 0), (28.0, 0, 0)]
+FPS = 24
+SETTLE = 8                   # recording: renders per video frame. More = cleaner and slower
+SAVE_TO = os.path.join(os.path.expanduser("~"), "Videos", "flow_panel")      # not OneDrive: hundreds of frames
+CROP_TOP = 44                # recording: cuts off the viewport toolbar (screen points)
+# ================================================================================
+
+LEVELS = 6
+
+
+def ease(u):
+    u = min(max(u, 0.0), 1.0)
+    return u * u * u * (u * (6 * u - 15) + 10)
+
+
+def smooth_path(keys, t):
+    """Smooth curve through the keys with no overshoot (monotone cubic)."""
+    k = np.asarray(keys, float)
+    x, y = k[:, 0], k[:, 1:]
+    h = np.diff(x)
+    d = np.diff(y, axis=0) / h[:, None]
+    m = np.zeros_like(y)                                   # starts and ends at rest
+    for i in range(1, len(x) - 1):
+        a, b = d[i - 1], d[i]
+        w1, w2 = 2 * h[i] + h[i - 1], h[i] + 2 * h[i - 1]
+        same = a * b > 0
+        m[i][same] = (w1 + w2) / (w1 / a[same] + w2 / b[same])
+    t = min(max(t, x[0]), x[-1])
+    i = min(int(np.searchsorted(x, t, side="right")) - 1, len(x) - 2)
+    u = (t - x[i]) / h[i]
+    return ((1 + 2 * u) * (1 - u) ** 2 * y[i] + u * (1 - u) ** 2 * h[i] * m[i]
+            + u * u * (3 - 2 * u) * y[i + 1] + u * u * (u - 1) * h[i] * m[i + 1])
+
+
+def meshes(stage, skip=()):
+    """-> [(prim, world points, triangles)]"""
+    out = []
+    for prim in stage.Traverse():
+        if not prim.IsA(UsdGeom.Mesh) or prim.GetName() in skip:
+            continue
+        m = UsdGeom.Mesh(prim)
+        pts = m.GetPointsAttr().Get()
+        if pts is None or len(pts) == 0:
+            continue
+        pts = np.asarray(pts, float)
+        M = np.array(UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(Usd.TimeCode.Default()), float)
+        cnt = np.asarray(m.GetFaceVertexCountsAttr().Get())
+        idx = np.asarray(m.GetFaceVertexIndicesAttr().Get())
+        first = np.concatenate([[0], np.cumsum(cnt)[:-1]])
+        tri = [np.stack([idx[first[cnt > j]], idx[first[cnt > j] + j - 1], idx[first[cnt > j] + j]], 1)
+               for j in range(2, int(cnt.max()))]
+        out.append((prim, pts @ M[:3, :3] + M[3, :3], np.concatenate(tri)))
+    return out
+
+
+def box(parts):
+    lo = np.min([p.min(0) for _, p, _ in parts], 0)
+    hi = np.max([p.max(0) for _, p, _ in parts], 0)
+    return lo, hi
+
+
+
+def unit(v):
+    return v / np.linalg.norm(v)
+
+
+def matrix(x, y, z, origin=(0, 0, 0)):
+    M = np.eye(4)
+    M[0, :3], M[1, :3], M[2, :3], M[3, :3] = x, y, z, origin
+    return Gf.Matrix4d(*[float(q) for q in M.ravel()])
+
+
+def find_library():
+    tries = [LIB]
+    try:
+        import omni.usd
+        url = (omni.usd.get_context().get_stage_url() or "").replace("file:///", "").replace("file:/", "")
+        tries.append(os.path.dirname(url))
+    except Exception:
+        pass
+    for p in tries:
+        if p and os.path.exists(os.path.join(p, "index.json")):
+            return os.path.abspath(p)
+    raise RuntimeError(f"Library folder not found. Set LIB at the top. Tried: {tries}")
+
+
+# ==================================================================== the wheels, colours and camera
+class Flow:
+    def __init__(self, lib):
+        self.lib = lib
+        self.index = json.load(open(os.path.join(lib, "index.json")))
+        self.geoms = self.index["geometries"]
+        self.has_pred = self.index.get("has_pred", True)
+        if QUANTITY not in self.geoms[0]["cases"][0]["clim"]:
+            raise RuntimeError(f"QUANTITY must be one of {list(self.geoms[0]['cases'][0]['clim'])}")
+        lim = [c["clim"][QUANTITY]["value"] for g in self.geoms for c in g["cases"]]
+        self.lo, self.hi = min(a[0] for a in lim), max(a[1] for a in lim)
+        try:
+            lut = np.asarray(self.index["luts"]["viridis"], np.float32)
+            lut = lut / 255.0 if lut.max() > 1.5 else lut
+            assert lut.ndim == 2 and lut.shape[1] >= 3
+            self.lut = lut[:, :3]
+        except Exception:
+            a = np.array([[68, 1, 84], [72, 40, 120], [62, 74, 137], [49, 104, 142], [38, 130, 142],
+                          [31, 158, 137], [53, 183, 121], [110, 206, 88], [181, 222, 43], [253, 231, 37]]) / 255.0
+            s = np.linspace(0, 1, len(a))
+            self.lut = np.stack([np.interp(np.linspace(0, 1, 256), s, a[:, i]) for i in range(3)], 1).astype(np.float32)
+        self.values, self.cache = [], {}
+        for g in self.geoms:
+            z = np.load(os.path.join(lib, g["fields"]))
+            cid = g["cases"][0]["id"]
+            self.values.append({(src, part): z[f"{cid}/imp1/{part}/{QUANTITY}/{src}"].astype(np.float32)
+                                for part in g["parts"]["imp1"] if part != "shroud"
+                                for src in (("pred", "truth") if self.has_pred else ("truth",))})
+        n_par = min(2, *(len(g.get("params", [])) for g in self.geoms))
+        self.params = np.array([g["params"][:n_par] for g in self.geoms], float).reshape(len(self.geoms), n_par)
+        self.param_names = list(self.index.get("param_names", ["Geometry param 1", "Geometry param 2"]))[:n_par]
+
+    def report(self):
+        if self.has_pred:
+            for g, v in zip(self.geoms, self.values):
+                d = np.concatenate([np.abs(v["pred", p] - v["truth", p]) for s, p in v if s == "pred"])
+                print(f"[Panel] {g['label']}: AI vs CFD, median difference {100 * np.median(d) / (self.hi - self.lo):.1f}% "
+                      f"of the colour range (95% of points within {100 * np.percentile(d, 95) / (self.hi - self.lo):.1f}%)")
+
+    def colours(self, g, src, part, level):
+        """level 0 = the real colours; up to LEVELS = the glow of the sweep."""
+        key = (g, src, part, level)
+        if key not in self.cache:
+            v = self.values[g][src, part].astype(float)
+            n = len(self.lut) - 1
+            k = np.clip(np.round((v - self.lo) / max(self.hi - self.lo, 1e-12) * n), 0, n).astype(int)
+            w = 0.85 * (level / LEVELS) ** 1.5
+            rgb = self.lut[k] * (1 - w) + np.array(FLASH_COLOUR, np.float32) * w
+            self.cache[key] = Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(rgb, dtype=np.float32))
+        return self.cache[key]
+
+    # ---------------------------------------------------------------- scene file
+    def build(self):
+        src = [Usd.Stage.Open(os.path.join(self.lib, g["usd"].replace("\\", "/"))) for g in self.geoms]
+        first = meshes(src[0], skip=("shroud",))
+        if not first:
+            raise RuntimeError("No meshes found in " + self.geoms[0]["usd"])
+        lo, hi = box(first)
+        self.c = (lo + hi) / 2
+        self.R = 0.5 * max((hi - lo)[1:])
+        sign, up = 1.0, np.array([0.0, 0.0, 1.0])
+        ax = src[0].GetPrimAtPath(f"{src[0].GetDefaultPrim().GetPath()}/Cameras/AxialCam")
+        if ax:
+            A = np.array(UsdGeom.Xformable(ax).ComputeLocalToWorldTransform(Usd.TimeCode.Default()), float)
+            sign = 1.0 if A[3, 0] >= self.c[0] else -1.0
+            up = np.eye(3)[1 if abs(A[1, 1]) > abs(A[1, 2]) else 2]
+        self.up, self.front = up, np.array([sign, 0.0, 0.0])
+        self.right = np.cross(self.up, self.front)
+
+        path = os.path.join(self.lib, "flow_panel.usdc")
+        layer = Sdf.Layer.FindOrOpen(path) if os.path.exists(path) else None
+        if layer:
+            layer.Clear()
+        else:
+            layer = Sdf.Layer.CreateNew(path)
+        stage = Usd.Stage.Open(layer)
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.GetStageUpAxis(src[0]))
+        UsdGeom.SetStageMetersPerUnit(stage, UsdGeom.GetStageMetersPerUnit(src[0]))
+        stage.SetDefaultPrim(UsdGeom.Xform.Define(stage, "/Flow").GetPrim())
+        cam = UsdGeom.Camera.Define(stage, "/Flow/PanelCam")
+        cam.CreateProjectionAttr(UsdGeom.Tokens.perspective)
+        cam.CreateFocalLengthAttr(24.0)
+        cam.CreateHorizontalApertureAttr(20.955)
+        cam.CreateVerticalApertureAttr(20.955 * 9 / 16)
+        cam.CreateClippingRangeAttr(Gf.Vec2f(float(0.02 * self.R), float(100.0 * self.R)))
+        UsdGeom.Xformable(cam).AddTransformOp().Set(self.camera(0, 0, 0))
+
+        names = []
+        for i, g in enumerate(self.geoms):
+            root = f"/Flow/Design_{i + 1}"
+            design = stage.DefinePrim(root, "Xform")
+            UsdGeom.Imageable(design).CreateVisibilityAttr().Set(
+                UsdGeom.Tokens.inherited if i == 0 else UsdGeom.Tokens.invisible)
+            design.GetReferences().AddReference("./" + g["usd"].replace("\\", "/"))
+            for sub in ("Lights", "Cameras"):
+                p = stage.GetPrimAtPath(f"{root}/{sub}")
+                if p:
+                    p.SetActive(False)
+            secs = []
+            for imp in stage.GetPrimAtPath(root).GetChildren():
+                for sec in [s for s in imp.GetChildren() if s.GetName().startswith("Sector_")]:
+                    secs.append(f"{imp.GetName()}/{sec.GetName()}")
+                    for part in list(sec.GetChildren()):
+                        name = part.GetName()
+                        if name == "shroud":
+                            part.SetActive(False)
+                        elif (self.sources[0], name) in self.values[i]:
+                            n, m = len(UsdGeom.Mesh(part).GetPointsAttr().Get()), len(self.values[i][self.sources[0], name])
+                            if n != m:
+                                raise RuntimeError(f"{part.GetPath()}: {n} points but {m} values")
+                            UsdGeom.PrimvarsAPI(part).CreatePrimvar(
+                                "displayColor", Sdf.ValueTypeNames.Color3fArray,
+                                UsdGeom.Tokens.vertex).Set(self.colours(i, self.sources[0], name, 0))
+            names.append(sorted(secs))
+        if not names[0] or any(n != names[0] for n in names):
+            raise RuntimeError(f"The designs do not have the same sectors: {[len(n) for n in names]}")
+        self.sectors = names[0]
+
+        # order of the sweep: clockwise from 12 o'clock as seen by the camera; left half = CFD in Compare
+        mid = {}
+        for prim, P, _ in first:
+            parts = str(prim.GetPath()).split("/")
+            mid.setdefault("/".join(parts[-3:-1]), []).append(P.mean(0) - self.c)
+        xy = np.array([[np.mean(mid[s], 0) @ self.right, np.mean(mid[s], 0) @ self.up] for s in self.sectors])
+        turn = np.arctan2(xy[:, 0], xy[:, 1]) % (2 * np.pi)
+        self.rank = np.argsort(np.argsort(turn)) / max(len(turn) - 1, 1)
+        self.left = xy[:, 0] < 0
+
+        f, u, r = self.front, self.up, self.right
+        for name, frm, power in (("Key", f + 0.7 * u - 0.6 * r, 1600), ("Fill", f + 0.1 * u + 1.0 * r, 600),
+                                 ("Rim", 0.15 * f + 1.0 * u + 0.5 * r, 1200)):
+            lt = UsdLux.DistantLight.Define(stage, f"/Flow/Lights/{name}")
+            lt.CreateIntensityAttr(float(power * BRIGHTNESS))
+            lt.CreateAngleAttr(3.0)
+            b = unit(frm)
+            x = unit(np.cross(u, b))
+            UsdGeom.Xformable(lt).AddTransformOp().Set(matrix(x, np.cross(b, x), b))
+        UsdLux.DomeLight.Define(stage, "/Flow/Lights/Soft").CreateIntensityAttr(float(450 * BRIGHTNESS))
+        self.build_ring(stage)
+        layer.Save()
+        return path
+
+    def build_ring(self, stage):
+        na, nb = 180, 10
+        i, j = np.meshgrid(np.arange(na), np.arange(nb), indexing="ij")
+        i2, j2 = (i + 1) % na, (j + 1) % nb
+        quads = np.stack([i * nb + j, i2 * nb + j, i2 * nb + j2, i * nb + j2], 2).reshape(-1, 4)
+        ring = UsdGeom.Mesh.Define(stage, "/Flow/Ring")
+        ring.CreateFaceVertexCountsAttr(Vt.IntArray.FromNumpy(np.full(len(quads), 4, np.int32)))
+        ring.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(np.ascontiguousarray(quads.ravel(), dtype=np.int32)))
+        ring.CreateSubdivisionSchemeAttr("none")
+        ring.CreatePointsAttr(self.ring_points(0.5 * self.R, 0.0, 1.0))
+        ring.CreateVisibilityAttr().Set(UsdGeom.Tokens.invisible)
+        mat = UsdShade.Material.Define(stage, "/Flow/Looks/Ring")
+        sh = UsdShade.Shader.Define(stage, "/Flow/Looks/Ring/Surface")
+        sh.CreateIdAttr("UsdPreviewSurface")
+        sh.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*RING_COLOUR))
+        sh.CreateInput("emissiveColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*[q * RING_GLOW for q in RING_COLOUR]))
+        mat.CreateSurfaceOutput().ConnectToSource(sh.ConnectableAPI(), "surface")
+        UsdShade.MaterialBindingAPI.Apply(ring.GetPrim()).Bind(mat)
+
+    def ring_points(self, radius, a, size):
+        ta, tb = np.meshgrid(np.arange(180) * 2 * np.pi / 180, np.arange(10) * 2 * np.pi / 10, indexing="ij")
+        tube = 0.009 * self.R * max(size, 1e-3)
+        rad = radius + tube * np.cos(tb)
+        X = (self.c + (a + tube * np.sin(tb))[..., None] * self.front + (rad * np.cos(ta))[..., None] * self.right
+             + (rad * np.sin(ta))[..., None] * self.up)
+        return Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(X.reshape(-1, 3), dtype=np.float32))
+
+    @property
+    def sources(self):
+        return ("pred", "truth") if self.has_pred else ("truth",)
+
+    def camera(self, az, el, aside):
+        a, e = math.radians(az), math.radians(el)
+        back = math.cos(e) * (math.cos(a) * self.front + math.sin(a) * self.right) + math.sin(e) * self.up
+        x = unit(np.cross(self.up, back))
+        eye = self.c + END_DISTANCE * self.R * back + aside * self.R * x
+        return matrix(x, np.cross(back, x), back, eye)
+
+    # ---------------------------------------------------------------- live part
+    def attach(self, stage):
+        self.stage, self.col, self.jobs = stage, {}, {}
+        self.vis = [UsdGeom.Imageable(stage.GetPrimAtPath(f"/Flow/Design_{i + 1}")).GetVisibilityAttr()
+                    for i in range(len(self.geoms))]
+        for i in range(len(self.geoms)):
+            for s in self.sectors:
+                sec = stage.GetPrimAtPath(f"/Flow/Design_{i + 1}/{s}")
+                self.col[i, s] = {p.GetName(): UsdGeom.PrimvarsAPI(p).GetPrimvar("displayColor")
+                                  for p in sec.GetChildren() if (self.sources[0], p.GetName()) in self.values[i]}
+        self.cam_op = UsdGeom.Xformable(stage.GetPrimAtPath("/Flow/PanelCam")).GetOrderedXformOps()[0]
+        ring = stage.GetPrimAtPath("/Flow/Ring")
+        self.ring_vis, self.ring_pts = UsdGeom.Imageable(ring).GetVisibilityAttr(), UsdGeom.Mesh(ring).GetPointsAttr()
+        self.shown = {(i, s): (self.sources[0], 0) for i in range(len(self.geoms)) for s in self.sectors}
+        self.visible, self.cut, self.cam_now = {0}, {}, None
+
+    def shape(self, g):
+        """Points of one design in shaft coordinates; the 15 sectors normally share one set."""
+        if g not in self.jobs:
+            jobs, hub = {}, []
+            for s in self.sectors:
+                for p in self.stage.GetPrimAtPath(f"/Flow/Design_{g + 1}/{s}").GetChildren():
+                    if p.GetName() not in self.col[g, s]:
+                        continue
+                    at = UsdGeom.Mesh(p).GetPointsAttr()
+                    raw = at.Get()
+                    P = np.asarray(raw, float)
+                    key = (p.GetName(), hash(P.astype(np.float32).tobytes()))
+                    if key not in jobs:
+                        M = np.array(UsdGeom.Xformable(p).ComputeLocalToWorldTransform(Usd.TimeCode.Default()), float)
+                        W = P @ M[:3, :3] + M[3, :3] - self.c
+                        a, h, v = W @ self.front, W @ self.right, W @ self.up
+                        r = np.hypot(h, v)
+                        d = np.maximum(r, 1e-9)
+                        ray = ((h / d)[:, None] * self.right + (v / d)[:, None] * self.up)
+                        jobs[key] = (raw, a, r, ray, np.linalg.inv(M), [])
+                        if p.GetName() == "hub":
+                            hub.append(np.stack([r, a], 1))
+                    jobs[key][5].append(at)
+            H = np.concatenate(hub) if hub else np.concatenate([np.stack([j[2], j[1]], 1) for j in jobs.values()])
+            bins = np.linspace(H[:, 0].min(), H[:, 0].max(), 80)
+            which = np.digitize(H[:, 0], bins)
+            prof = np.array([[H[which == b, 0].mean(), H[which == b, 1].mean()] for b in range(1, 81) if (which == b).any()])
+            self.jobs[g] = (list(jobs.values()), prof)
+        return self.jobs[g]
+
+    def set_cut(self, g, side, edge):
+        """side 'in': only what lies inside radius edge; 'out': only outside it; None: the whole design.
+        Points beyond the edge are gathered on the hub surface at the edge, so nothing sticks out."""
+        if self.cut.get(g) == (side, edge):
+            return
+        jobs, prof = self.shape(g)
+        for raw, a, r, ray, inv, attrs in jobs:
+            if side is None:
+                arr = raw
+            else:
+                move = r > edge if side == "in" else r < edge
+                aa = np.where(move, np.interp(edge, prof[:, 0], prof[:, 1]), a)
+                X = self.c + aa[:, None] * self.front + np.where(move, edge, r)[:, None] * ray
+                arr = Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(X @ inv[:3, :3] + inv[3, :3], dtype=np.float32))
+            for at in attrs:
+                at.Set(arr)
+        self.cut[g] = (side, edge)
+
+    def target(self, k, ev):
+        if ev["mode"] == "split":
+            return "truth" if self.left[k] else self.sources[0]
+        return "truth" if ev["mode"] == "cfd" else self.sources[0]
+
+    def params_at(self, t, events):
+        p = self.params[events[0]["g"]]
+        for ev in events[1:]:
+            if t >= ev["t"]:
+                p = p if ev.get("from") is None else ev["from"]
+                p = p + (self.params[ev["g"]] - p) * ease((t - ev["t"]) / SCAN)
+        return p
+
+    def paint(self, g, events, t):
+        for k, s in enumerate(self.sectors):
+            now, since = self.target(k, events[0]), -1e9
+            for ev in events[1:]:
+                te = ev["t"] + self.rank[k] * SWEEP
+                new = self.target(k, ev)
+                if t >= te and new != now:
+                    now, since = new, te
+            level = min(max(0, math.ceil(LEVELS * (1 - (t - since) / FLASH) - 1e-9)), LEVELS)
+            if self.shown[g, s] != (now, level):
+                for part, pv in self.col[g, s].items():
+                    pv.Set(self.colours(g, now, part, level))
+                self.shown[g, s] = (now, level)
+
+    def show(self, t, events, cam):
+        """Put the scene in the state it has at time t. Only touches what changed."""
+        past = [events[0]] + [e for e in events[1:] if e["t"] <= t]
+        last = max((i for i in range(1, len(past)) if past[i]["g"] != past[i - 1]["g"]), default=0)
+        new, old = past[-1]["g"], None
+        if last and t - past[last]["t"] < SCAN:
+            old = past[last - 1]["g"]
+        self.paint(new, past[last:], t)
+        if old is not None:
+            first = max((i for i in range(1, last) if past[i]["g"] != past[i - 1]["g"]), default=0)
+            self.paint(old, past[first:last], t)
+            u = (t - past[last]["t"]) / SCAN
+            edge = round(1.02 * max(self.shape(g)[1][-1, 0] for g in (old, new)) * (0.45 * u + 0.55 * ease(u)), 4)
+            self.set_cut(new, "in", edge)
+            self.set_cut(old, "out", edge)
+            prof = self.shape(new)[1]
+            self.ring_pts.Set(self.ring_points(edge, float(np.interp(edge, prof[:, 0], prof[:, 1])) + 0.012 * self.R,
+                                               min(1.0, u / 0.1, (1 - u) / 0.1)))
+        else:
+            self.set_cut(new, None, 0)
+        want = {new} if old is None else {new, old}
+        ring = old is not None and RING_GLOW > 0
+        for g in want - self.visible:
+            self.vis[g].Set(UsdGeom.Tokens.inherited)
+        for g in self.visible - want:
+            self.vis[g].Set(UsdGeom.Tokens.invisible)
+            self.set_cut(g, None, 0)
+        if ring != getattr(self, "ring_on", False):
+            self.ring_vis.Set(UsdGeom.Tokens.inherited if ring else UsdGeom.Tokens.invisible)
+            self.ring_on = ring
+        self.visible = want
+        if cam != self.cam_now:
+            self.cam_op.Set(self.camera(*cam))
+            self.cam_now = cam
+
+
+def demo_events(n):
+    return [{"t": t, "g": min(max(d, 1), n) - 1, "mode": m} for t, d, m in DEMO]
+
+
+def demo_camera(t):
+    az, el = smooth_path(DEMO_CAMERA, t)
+    return float(az), float(el), ASIDE * ease(t / 2.0)
+
+
+# ==================================================================== the panel
+def C(r, g, b, a=255):
+    return (a << 24) | (b << 16) | (g << 8) | r
+
+
+WHITE, SOFT, DIM = C(255, 255, 255), C(196, 207, 222), C(140, 153, 172)
+ACCENT = C(64, 200, 235)
+
+
+class Panel:
+    def __init__(self, flow):
+        import omni.kit.app
+        import omni.ui as ui
+        import omni.usd
+        from omni.kit.viewport.utility import get_active_viewport_window
+        self.ui, self.flow = ui, flow
+        self.ctx = omni.usd.get_context()
+        self.stage = self.ctx.get_stage()
+        flow.attach(self.stage)
+        self.events = [{"t": 0.0, "g": 0, "mode": "ai" if flow.has_pred else "cfd"}]
+        self.rest, self.cam = (0.0, 0.0, ASIDE), None
+        self.clock, self.playing, self.recording, self.busy, self.edit = 0.0, False, False, False, False
+        self.last = time.time()
+        self.window = get_active_viewport_window()
+        self.frame = self.window.get_frame("flow_panel")
+        self.draw()
+        self.controls = ui.Window("Flow panel controls", width=330, height=150)
+        with self.controls.frame:
+            with ui.VStack(spacing=6, style={"margin": 2}):
+                ui.Button("Play demo", clicked_fn=self.play, height=30)
+                ui.Button("Record with panel", clicked_fn=lambda: self.record(True), height=30)
+                ui.Button("Record without panel", clicked_fn=lambda: self.record(False), height=30)
+        self.sub = omni.kit.app.get_app().get_update_event_stream().create_subscription_to_pop(
+            self.tick, name="flow panel")
+        self.refresh()
+
+    # ---------------------------------------------------------------- look
+    def draw(self):
+        ui = self.ui
+        self.design_btn, self.mode_btn, self.sliders = [], {}, []
+        self.frame.clear()
+        with self.frame:
+            self.root = ui.ZStack()
+            with self.root:
+                self.tags = ui.VStack(visible=False)               # names of the two halves in Compare
+                with self.tags:
+                    ui.Spacer(height=ui.Fraction(1))
+                    with ui.HStack(height=30):
+                        ui.Spacer(width=ui.Fraction(16))
+                        ui.Label("CFD simulation", width=ui.Fraction(22), alignment=ui.Alignment.CENTER,
+                                 style={"font_size": 22, "color": WHITE})
+                        ui.Spacer(width=ui.Fraction(5))
+                        ui.Label("AI prediction", width=ui.Fraction(22), alignment=ui.Alignment.CENTER,
+                                 style={"font_size": 22, "color": ACCENT})
+                        ui.Spacer(width=ui.Fraction(35))
+                    ui.Spacer(height=12)
+                with ui.HStack():
+                    ui.Spacer(width=ui.Fraction(1))
+                    with ui.VStack(width=300):
+                        ui.Spacer(height=ui.Fraction(1))
+                        self.card = ui.ZStack(height=0, content_clipping=True)
+                        with self.card:
+                            ui.Rectangle(style={"background_color": C(14, 20, 31, 225), "border_radius": 14,
+                                                "border_width": 1, "border_color": C(70, 88, 112, 160)})
+                            with ui.HStack():
+                                ui.Spacer(width=20)
+                                with ui.VStack(height=0, spacing=0):
+                                    self.draw_card()
+                                ui.Spacer(width=20)
+                        ui.Spacer(height=ui.Fraction(1))
+                    ui.Spacer(width=26)
+
+    def draw_card(self):
+        ui, f = self.ui, self.flow
+        label = lambda s, size, col, h: ui.Label(s, height=h, style={"font_size": size, "color": col})
+        ui.Spacer(height=18)
+        label(TITLE, 24, WHITE, 28)
+        label(SUBTITLE, 15, SOFT, 20)
+        ui.Spacer(height=18)
+        label("Design", 15, SOFT, 20)
+        ui.Spacer(height=5)
+        with ui.HStack(height=38, spacing=6):
+            for i, g in enumerate(f.geoms):
+                self.design_btn.append(ui.Button(g["label"].replace("Geometry ", ""),
+                                                 clicked_fn=lambda i=i: self.choose(g=i)))
+        ui.Spacer(height=16)
+        for k, name in enumerate(f.param_names):
+            label(name, 15, SOFT, 20)
+            ui.Spacer(height=4)
+            s = ui.FloatSlider(min=0.0, max=1.0, height=20, style={
+                "draw_mode": ui.SliderDrawMode.FILLED, "background_color": C(44, 56, 74),
+                "secondary_color": ACCENT, "color": C(0, 0, 0, 0), "border_radius": 6, "font_size": 12})
+            s.model.add_begin_edit_fn(lambda m: setattr(self, "edit", True))
+            s.model.add_end_edit_fn(lambda m: self.released())
+            self.sliders.append(s)
+            ui.Spacer(height=12)
+        if f.has_pred:
+            ui.Spacer(height=4)
+            label("Show", 15, SOFT, 20)
+            ui.Spacer(height=5)
+            with ui.HStack(height=34, spacing=6):
+                for mode, text in (("ai", "AI"), ("cfd", "CFD"), ("split", "Compare")):
+                    self.mode_btn[mode] = ui.Button(text, clicked_fn=lambda m=mode: self.choose(mode=m))
+        ui.Spacer(height=20)
+        label(BAR_TITLE, 15, SOFT, 20)
+        ui.Spacer(height=4)
+        with ui.HStack(height=14, spacing=0):
+            for q in np.linspace(0, len(f.lut) - 1, 64).astype(int):
+                ui.Rectangle(style={"background_color": C(*[int(round(255 * float(v))) for v in f.lut[q]])})
+        with ui.HStack(height=20):
+            ui.Label("low", style={"font_size": 14, "color": DIM})
+            ui.Label("high", alignment=ui.Alignment.RIGHT_CENTER, style={"font_size": 14, "color": DIM})
+        if NOTE:
+            ui.Spacer(height=6)
+            label(NOTE, 12, DIM, 16)
+        ui.Spacer(height=16)
+
+    def refresh(self):
+        """Highlight the current design and source, move the sliders."""
+        auto = self.playing or self.recording                      # by hand: light up the click at once
+        cur = [e for e in self.events if e["t"] <= self.clock or not auto] or self.events[:1]
+        g, mode = cur[-1]["g"], cur[-1]["mode"]
+        if (g, mode) != getattr(self, "lit", None):
+            self.lit = (g, mode)
+            for i, b in enumerate(self.design_btn):
+                b.style = self.button_style(i == g)
+            for m, b in self.mode_btn.items():
+                b.style = self.button_style(m == mode)
+            self.tags.visible = mode == "split" and self.card.visible
+        if not self.edit:
+            for s, v in zip(self.sliders, self.flow.params_at(self.clock, self.events)):
+                if abs(s.model.get_value_as_float() - v) > 1e-4:
+                    s.model.set_value(float(v))
+
+    def button_style(self, on):
+        return {"Button": {"background_color": ACCENT if on else C(44, 56, 74), "border_radius": 8, "margin": 0},
+                "Button:hovered": {"background_color": ACCENT if on else C(62, 78, 102)},
+                "Button.Label": {"color": C(8, 16, 26) if on else WHITE, "font_size": 17}}
+
+    # ---------------------------------------------------------------- behaviour
+    def choose(self, g=None, mode=None, start=None):
+        if self.recording:
+            return
+        self.playing = False
+        now = [e for e in self.events if e["t"] <= self.clock] or self.events[:1]
+        start_t = self.clock                                       # a ring on its way finishes first
+        for a, b in zip(now, now[1:]):
+            if a["g"] != b["g"] and self.clock - b["t"] < SCAN:
+                start_t = b["t"] + SCAN
+        pending = self.events[-1]                                  # so fast clicks add up
+        new = {"t": start_t, "g": pending["g"] if g is None else g,
+               "mode": pending["mode"] if mode is None else mode,
+               "from": self.flow.params_at(start_t, now) if start is None else start}
+        done = [i for i, e in enumerate(now) if self.clock - e["t"] > SCAN + SWEEP + FLASH]
+        self.events = now[done[-1] if done else 0:] + [new]
+
+    def released(self):
+        """A slider was let go: take the closest design that has really been computed."""
+        self.edit = False
+        p = np.array([s.model.get_value_as_float() for s in self.sliders])
+        self.choose(g=int(np.argmin(np.linalg.norm(self.flow.params - p, axis=1))), start=p)
+
+    def start_demo(self):
+        self.events, self.clock = demo_events(len(self.flow.geoms)), 0.0
+        if not self.flow.has_pred:
+            self.events = [{**e, "mode": "cfd"} for e in self.events]
+        self.edit = False
+
+    def play(self):
+        if not self.recording:
+            self.start_demo()
+            self.playing, self.last = True, time.time()
+
+    def step(self):
+        cam = demo_camera(self.clock) if self.playing or self.recording else self.rest
+        self.flow.show(self.clock, self.events, cam)
+        self.refresh()
+
+    def tick(self, _):
+        if self.ctx.get_stage() != self.stage:
+            self.close()                                           # another scene was opened
+            return
+        now = time.time()
+        dt, self.last = min(now - self.last, 0.1), now
+        if self.recording:
+            return
+        self.clock += dt
+        if self.playing and self.clock > DEMO_END:
+            self.playing = False
+        try:
+            self.step()
+        except Exception:
+            traceback.print_exc()
+            self.close()
+
+    # ---------------------------------------------------------------- recording
+    def record(self, with_panel):
+        if not self.recording:
+            self.recording, self.playing = True, False
+            self.task = asyncio.ensure_future(self.record_async(with_panel))
+
+    async def record_async(self, with_panel):
+        import omni.kit.app
+        import omni.kit.renderer_capture
+        app = omni.kit.app.get_app()
+        grab = omni.kit.renderer_capture.acquire_renderer_capture_interface()
+        name = ("panel" if with_panel else "clean") + time.strftime("_%H%M%S")
+        folder = os.path.join(SAVE_TO, name)
+        os.makedirs(folder, exist_ok=True)
+        files, n = [], int(round(DEMO_END * FPS)) + 1
+        try:
+            from PIL import Image
+            scale = self.ui.Workspace.get_dpi_scale()
+            x0, y0 = self.root.screen_position_x, self.root.screen_position_y
+            area = [x0 * scale, (y0 + CROP_TOP) * scale, (x0 + self.root.computed_width) * scale,
+                    (y0 + self.root.computed_height) * scale]
+            self.controls.visible = False
+            self.card.visible = with_panel
+            self.lit = None
+            self.start_demo()
+            self.step()
+            print(f"[Panel] recording {n} frames, takes a few minutes. Don't touch Isaac Sim or cover its window")
+            for _ in range(40):
+                await app.next_update_async()
+            for f in range(n):
+                self.clock = f / FPS
+                self.step()
+                for _ in range(SETTLE):
+                    await app.next_update_async()
+                raw = os.path.join(folder, f"frame_{f:04d}.png")
+                grab.capture_next_frame_swapchain(raw)
+                await app.next_update_async()
+                grab.wait_async_capture()
+                for _ in range(50):
+                    if os.path.exists(raw) and os.path.getsize(raw) > 0:
+                        break
+                    await app.next_update_async()
+                with Image.open(raw) as im:
+                    w, h = im.size
+                    a = [int(min(max(v, 0), m)) for v, m in zip(area, (w, h, w, h))]
+                    a[2] -= (a[2] - a[0]) % 2                      # video needs even sizes
+                    a[3] -= (a[3] - a[1]) % 2
+                    out = im.convert("RGBA").crop(a)
+                out.save(raw)
+                files.append(raw)
+                if f == 0:
+                    print(f"[Panel] picture size {out.size[0]} x {out.size[1]}")
+                if f and f % 48 == 0:
+                    print(f"[Panel] {f} / {n}")
+        except Exception:
+            traceback.print_exc()
+        finally:
+            self.card.visible = True
+            self.controls.visible = True
+            self.lit, self.recording, self.last = None, False, time.time()
+        if len(files) < n:
+            print("[Panel] the recording stopped early, see the message above")
+            return
+        movie = os.path.join(SAVE_TO, name + ".mp4")
+        try:
+            omni.kit.app.get_app().get_extension_manager().set_extension_enabled_immediate("omni.videoencoding", True)
+            import video_encoding
+            enc = video_encoding.get_video_encoding_interface()
+            enc.start_encoding(movie, float(FPS), len(files), True)
+            for p in files:
+                enc.encode_next_frame_from_file(p)
+            enc.finalize_encoding()
+            print(f"[Panel] done: {movie}")
+        except Exception as e:
+            print(f"[Panel] frames are in {folder}, but the mp4 could not be made here ({e})")
+
+    def close(self):
+        self.sub = None
+        for act in (lambda: self.frame.clear(), lambda: setattr(self.controls, "visible", False)):
+            try:
+                act()
+            except Exception:
+                pass
+
+
+async def start():
+    try:
+        import carb.settings
+        import omni.kit.app
+        import omni.usd
+        app, ctx = omni.kit.app.get_app(), omni.usd.get_context()
+        old = getattr(builtins, "_FLOW_PANEL_OBJ", None)
+        if old is not None:
+            old.close()
+            builtins._FLOW_PANEL_OBJ = None
+        older = getattr(builtins, "_SURROGATE_PANEL_OBJ", None)
+        if older is not None:
+            try:
+                older.window.visible = False
+            except Exception:
+                pass
+        lib = find_library()
+        if os.path.basename(ctx.get_stage_url() or "") == "flow_panel.usdc":
+            await ctx.close_stage_async()
+        flow = Flow(lib)
+        path = flow.build()
+        flow.report()
+        await ctx.open_stage_async(path)
+        for _ in range(20):
+            await app.next_update_async()
+        s = carb.settings.get_settings()
+        s.set("/rtx/background/source/type", 2)
+        s.set("/rtx/background/source/color", list(BACKGROUND))
+        for k in ("guide/grid", "guide/axis", "hud"):
+            s.set(f"/persistent/app/viewport/Viewport/Viewport0/{k}/visible", False)
+        try:
+            import omni.kit.actions.core
+            omni.kit.actions.core.get_action_registry().execute_action(
+                "omni.kit.viewport.menubar.lighting", "set_lighting_mode_stage")
+        except Exception:
+            pass
+        from omni.kit.viewport.utility import get_active_viewport
+        view = get_active_viewport()
+        view.camera_path = "/Flow/PanelCam"
+        try:
+            view.fill_frame = True
+        except Exception:
+            pass
+        ctx.get_selection().clear_selected_prim_paths()
+        builtins._FLOW_PANEL_OBJ = Panel(flow)
+        print("[Panel] ready: click around, or press Play demo in the small control window")
+    except Exception:
+        traceback.print_exc()
+
+
+if __name__ == "__main__":
+    asyncio.ensure_future(start())
