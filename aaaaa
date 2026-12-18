@@ -1,0 +1,718 @@
+"""
+TECHNICAL PANEL: flow wheel, dark background, AI surrogate vs CFD.     Isaac Sim, Window > Script Editor.
+
+Open this file, press Ctrl+Enter. It writes flow_panel.usdc next to library.usda and opens it.
+library.usda and intro.usdc are never changed.
+
+To make the video:
+  1. In the small window press  Record my changes,  then click through the panel as you want it in the video.
+     (You may also orbit with Alt + left-drag; the movement is smoothed.)
+  2. Press  Stop and build movie.  Your clicks are written onto the timeline of a new scene, flow_movie.usdc,
+     which opens by itself.
+  3. Movie Capture: camera MovieCam, all frames, 24 fps.
+Pictures of the panel for every change, and changes.txt with the times, go to Videos/flow_panel.
+To get the panel back: run this script again.
+"""
+import asyncio
+import builtins
+import json
+import os
+import time
+import traceback
+
+import numpy as np
+from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, Vt
+
+# ======================================================================= settings
+LIB = r"C:\Users\castmar16\OneDrive - Baker Hughes\centrifugal compressor\library_t40_pred"
+TITLE = "AI surrogate model"
+SUBTITLE = "Predicted flow field vs CFD"
+NOTE = ""                    # small line at the bottom, e.g. "Pre-computed results"
+SHOW_KPIS = True             # efficiency, pressure ratio ... if the library has them
+QUANTITY_NAMES = {"p": "Pressure", "T": "Temperature", "speed": "Speed", "Mach_rel": "Rel. Mach"}
+BRIGHTNESS = 0.5             # same as in build_intro.py
+BACKGROUND = (0.03, 0.04, 0.055)
+DISTANCE = 4.6               # same as the last frame of the intro. Larger = smaller wheel, more room
+CARD = 285                   # width of the two panel cards
+FPS = 24
+SAVE_TO = os.path.join(os.path.expanduser("~"), "Videos", "flow_panel")
+# ================================================================================
+
+SOURCES = (("pred", "AI (MGN)"), ("truth", "CFD"), ("diff", "CFD - AI"), ("relerr", "Error %"))
+
+
+def meshes(stage, skip=()):
+    """-> [(prim, world points, triangles)]"""
+    out = []
+    for prim in stage.Traverse():
+        if not prim.IsA(UsdGeom.Mesh) or prim.GetName() in skip:
+            continue
+        m = UsdGeom.Mesh(prim)
+        pts = m.GetPointsAttr().Get()
+        if pts is None or len(pts) == 0:
+            continue
+        pts = np.asarray(pts, float)
+        M = np.array(UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(Usd.TimeCode.Default()), float)
+        cnt = np.asarray(m.GetFaceVertexCountsAttr().Get())
+        idx = np.asarray(m.GetFaceVertexIndicesAttr().Get())
+        first = np.concatenate([[0], np.cumsum(cnt)[:-1]])
+        tri = [np.stack([idx[first[cnt > j]], idx[first[cnt > j] + j - 1], idx[first[cnt > j] + j]], 1)
+               for j in range(2, int(cnt.max()))]
+        out.append((prim, pts @ M[:3, :3] + M[3, :3], np.concatenate(tri)))
+    return out
+
+
+def box(parts):
+    lo = np.min([p.min(0) for _, p, _ in parts], 0)
+    hi = np.max([p.max(0) for _, p, _ in parts], 0)
+    return lo, hi
+
+
+
+def unit(v):
+    return v / np.linalg.norm(v)
+
+
+def matrix(x, y, z, origin=(0, 0, 0)):
+    M = np.eye(4)
+    M[0, :3], M[1, :3], M[2, :3], M[3, :3] = x, y, z, origin
+    return Gf.Matrix4d(*[float(q) for q in M.ravel()])
+
+
+def find_library():
+    tries = [LIB]
+    try:
+        import omni.usd
+        url = (omni.usd.get_context().get_stage_url() or "").replace("file:///", "").replace("file:/", "")
+        tries.append(os.path.dirname(url))
+    except Exception:
+        pass
+    for p in tries:
+        if p and os.path.exists(os.path.join(p, "index.json")):
+            return os.path.abspath(p)
+    raise RuntimeError(f"Library folder not found. Set LIB at the top. Tried: {tries}")
+
+
+# ==================================================================== data and scene
+def ramp(stops):
+    a = np.array(stops, float) / 255.0
+    s = np.linspace(0, 1, len(a))
+    return np.stack([np.interp(np.linspace(0, 1, 256), s, a[:, i]) for i in range(3)], 1).astype(np.float32)
+
+
+VIRIDIS = ramp([[68, 1, 84], [72, 40, 120], [62, 74, 137], [49, 104, 142], [38, 130, 142], [31, 158, 137],
+                [53, 183, 121], [110, 206, 88], [181, 222, 43], [253, 231, 37]])
+BLUE_RED = ramp([[33, 102, 172], [103, 169, 207], [209, 229, 240], [247, 247, 247], [253, 219, 199],
+                 [239, 138, 98], [178, 24, 43]])
+
+
+class Flow:
+    def __init__(self, lib):
+        self.lib = lib
+        self.index = json.load(open(os.path.join(lib, "index.json")))
+        self.geoms = self.index["geometries"]
+        self.sources = [s for s in SOURCES if self.index.get("has_pred", True) or s[0] == "truth"]
+        have = self.geoms[0]["cases"][0]["clim"]
+        self.quantities = [q for q in self.index.get("quantities", list(have)) if q in have]
+        self.raw, self.cache = [], {}
+        for g in self.geoms:
+            z = np.load(os.path.join(lib, g["fields"]))
+            cid = g["cases"][0]["id"]
+            d = {}
+            for part in g["parts"]["imp1"]:
+                for q in self.quantities:
+                    for src in ("truth", "pred"):
+                        key = f"{cid}/imp1/{part}/{q}/{src}"
+                        if part != "shroud" and key in z.files and (src == "truth" or len(self.sources) > 1):
+                            d[part, q, src] = z[key].astype(float)
+            self.raw.append(d)
+        self.part_names = sorted({k[0] for k in self.raw[0]})
+        n = min(2, *(len(g.get("params", [])) for g in self.geoms))
+        self.params = np.array([g["params"][:n] for g in self.geoms], float).reshape(len(self.geoms), n)
+        self.param_names = list(self.index.get("param_names", ["Geometry param 1", "Geometry param 2"]))[:n]
+
+    def lut(self, src):
+        if src in ("diff", "relerr"):
+            return BLUE_RED
+        try:
+            a = np.asarray(self.index["luts"]["viridis"], np.float32)
+            a = a / 255.0 if a.max() > 1.5 else a
+            assert a.ndim == 2 and a.shape[1] >= 3
+            return a[:, :3]
+        except Exception:
+            return VIRIDIS
+
+    def field(self, g, q, src, part):
+        t = self.raw[g][part, q, "truth"]
+        if src == "truth":
+            return t
+        p = self.raw[g][part, q, "pred"]
+        if src == "pred":
+            return p
+        if src == "diff":
+            return t - p
+        out = np.zeros_like(t)
+        np.divide(100.0 * (t - p), t, out=out, where=np.abs(t) > (1e-3 if q == "speed" else 1e-12))
+        return out
+
+    def limits(self, g, q, src, shared):
+        kind = "value" if src in ("truth", "pred") else src
+        cases = [c for gg in (self.geoms if shared else [self.geoms[g]]) for c in gg["cases"]]
+        lo, hi = min(c["clim"][q][kind][0] for c in cases), max(c["clim"][q][kind][1] for c in cases)
+        if kind != "value":                                        # white = no difference
+            hi = max(abs(lo), abs(hi))
+            lo = -hi
+        return float(lo), float(hi)
+
+    def colours(self, state, part):
+        g, q, src, shared = state
+        key = (*state, part)
+        if key not in self.cache:
+            lo, hi = self.limits(g, q, src, shared)
+            lut = self.lut(src)
+            k = np.round((self.field(g, q, src, part) - lo) / max(hi - lo, 1e-12) * (len(lut) - 1))
+            self.cache[key] = Vt.Vec3fArray.FromNumpy(
+                np.ascontiguousarray(lut[np.clip(k, 0, len(lut) - 1).astype(int)], dtype=np.float32))
+        return self.cache[key]
+
+    def stats(self, g, q):
+        """min / mean / max of CFD and AI over the surface points, and how far apart they are."""
+        t = np.concatenate([self.field(g, q, "truth", p) for p in self.part_names])
+        out = {"truth": (t.min(), t.mean(), t.max())}
+        if len(self.sources) > 1:
+            p = np.concatenate([self.field(g, q, "pred", p) for p in self.part_names])
+            lo, hi = self.limits(g, q, "truth", True)
+            out["pred"] = (p.min(), p.mean(), p.max())
+            out["mae"] = 100 * np.abs(p - t).mean() / max(hi - lo, 1e-12)
+        return out
+
+    def profile(self, g, q, src, n=28):
+        """Average along the hub, from the eye to the rim."""
+        part, r = self.radius[g]
+        v = self.field(g, q, src, part)
+        b = np.clip(((r - r.min()) / max(np.ptp(r), 1e-9) * n).astype(int), 0, n - 1)
+        cnt = np.bincount(b, minlength=n)
+        ok = cnt > 0
+        m = np.bincount(b, v, minlength=n)[ok] / cnt[ok]
+        return np.interp(np.arange(n), np.flatnonzero(ok), m)
+
+    # ---------------------------------------------------------------- scenes
+    def measure(self):
+        src = [Usd.Stage.Open(os.path.join(self.lib, g["usd"].replace("\\", "/"))) for g in self.geoms]
+        found = [meshes(s, skip=("shroud",)) for s in src]
+        if not all(found):
+            raise RuntimeError("No meshes found in one of the designs")
+        lo, hi = box(found[0])
+        self.c, self.R = (lo + hi) / 2, 0.5 * max((hi - lo)[1:])
+        sign, up = 1.0, np.array([0.0, 0.0, 1.0])
+        ax = src[0].GetPrimAtPath(f"{src[0].GetDefaultPrim().GetPath()}/Cameras/AxialCam")
+        if ax:
+            A = np.array(UsdGeom.Xformable(ax).ComputeLocalToWorldTransform(Usd.TimeCode.Default()), float)
+            sign = 1.0 if A[3, 0] >= self.c[0] else -1.0
+            up = np.eye(3)[1 if abs(A[1, 1]) > abs(A[1, 2]) else 2]
+        self.up, self.front = up, np.array([sign, 0.0, 0.0])
+        self.right = np.cross(self.up, self.front)
+        self.home = matrix(self.right, self.up, self.front, self.c + DISTANCE * self.R * self.front)
+        self.axis = (UsdGeom.GetStageUpAxis(src[0]), UsdGeom.GetStageMetersPerUnit(src[0]))
+        want = "hub" if "hub" in self.part_names else self.part_names[0]
+        self.radius = []
+        for f in found:
+            P = next(P for prim, P, _ in f if prim.GetName() == want) - self.c
+            self.radius.append((want, np.hypot(P @ self.up, P @ self.right)))
+
+    def scene(self, name, states=None, cams=None):
+        """states / cams = one entry per video frame -> an animated scene; without them: the panel scene."""
+        path = os.path.join(self.lib, name)
+        layer = Sdf.Layer.FindOrOpen(path) if os.path.exists(path) else None
+        if layer:
+            layer.Clear()
+        else:
+            layer = Sdf.Layer.CreateNew(path)
+        stage = Usd.Stage.Open(layer)
+        UsdGeom.SetStageUpAxis(stage, self.axis[0])
+        UsdGeom.SetStageMetersPerUnit(stage, self.axis[1])
+        stage.SetDefaultPrim(UsdGeom.Xform.Define(stage, "/Flow").GetPrim())
+        cam = UsdGeom.Camera.Define(stage, "/Flow/" + ("MovieCam" if states else "PanelCam"))
+        cam.CreateProjectionAttr(UsdGeom.Tokens.perspective)
+        cam.CreateFocalLengthAttr(24.0)
+        cam.CreateHorizontalApertureAttr(20.955)
+        cam.CreateVerticalApertureAttr(20.955 * 9 / 16)
+        cam.CreateClippingRangeAttr(Gf.Vec2f(float(0.02 * self.R), float(100.0 * self.R)))
+        cam_op = UsdGeom.Xformable(cam).AddTransformOp()
+        cam_op.Set(self.home)
+        if states:
+            stage.SetStartTimeCode(0)
+            stage.SetEndTimeCode(len(states) - 1)
+            stage.SetTimeCodesPerSecond(FPS)
+            stage.SetFramesPerSecond(FPS)
+            for f, M in enumerate(cams):
+                cam_op.Set(Gf.Matrix4d(*[float(q) for q in np.asarray(M).ravel()]), Usd.TimeCode(f))
+        away = Gf.Vec3d(*[float(x) for x in -2000.0 * self.R * self.up])
+        here = Gf.Vec3d(0.0, 0.0, 0.0)
+        first = (0, self.quantities[0], self.sources[0][0], True)
+        for i, g in enumerate(self.geoms):
+            mine = [s for s in (states or []) if s[0] == i]
+            if states and not mine:
+                continue
+            root = UsdGeom.Xform.Define(stage, f"/Flow/Design_{i + 1}")
+            if states:
+                # USD blends between keys: a jump needs a key on the frame before it and one on the frame itself
+                op = root.AddTranslateOp(opSuffix="move")
+                on = [s[0] == i for s in states]
+                op.Set(here if on[0] else away, Usd.TimeCode(0))
+                for f in range(1, len(on)):
+                    if on[f] != on[f - 1]:
+                        op.Set(here if on[f - 1] else away, Usd.TimeCode(f - 1))
+                        op.Set(here if on[f] else away, Usd.TimeCode(f))
+            else:
+                root.CreateVisibilityAttr().Set(UsdGeom.Tokens.inherited if i == 0 else UsdGeom.Tokens.invisible)
+            model = f"/Flow/Design_{i + 1}/Model"
+            stage.DefinePrim(model).GetReferences().AddReference("./" + g["usd"].replace("\\", "/"))
+            for sub in ("Lights", "Cameras"):
+                p = stage.GetPrimAtPath(f"{model}/{sub}")
+                if p:
+                    p.SetActive(False)
+            # what this design shows on each frame; while it is parked it already wears its next colours
+            wear, nxt = [], None
+            for s in reversed(states or []):
+                nxt = s if s[0] == i else nxt
+                wear.append(nxt or mine[-1])
+            wear.reverse()
+            count = 0
+            for part in self.design_parts(stage, i, drop_shroud=True):
+                name = part.GetName()
+                n, m = len(UsdGeom.Mesh(part).GetPointsAttr().Get()), len(self.raw[i][name, self.quantities[0], "truth"])
+                if n != m:
+                    raise RuntimeError(f"{part.GetPath()}: {n} points but {m} values")
+                pv = UsdGeom.PrimvarsAPI(part).CreatePrimvar("displayColor", Sdf.ValueTypeNames.Color3fArray,
+                                                             UsdGeom.Tokens.vertex)
+                pv.Set(self.colours(wear[0] if states else (i, *first[1:]), name))
+                if states and len(set(wear)) > 1:
+                    pv.Set(self.colours(wear[0], name), Usd.TimeCode(0))
+                    for f in range(1, len(wear)):
+                        if wear[f] != wear[f - 1]:
+                            pv.Set(self.colours(wear[f - 1], name), Usd.TimeCode(f - 1))
+                            pv.Set(self.colours(wear[f], name), Usd.TimeCode(f))
+                count += 1
+            if not count:
+                raise RuntimeError(f"No Sector_xx/blade or hub found in {g['label']}")
+        f, u, r = self.front, self.up, self.right
+        for name_, frm, power in (("Key", f + 0.7 * u - 0.6 * r, 1600), ("Fill", f + 0.1 * u + 1.0 * r, 600),
+                                  ("Rim", 0.15 * f + 1.0 * u + 0.5 * r, 1200)):
+            lt = UsdLux.DistantLight.Define(stage, f"/Flow/Lights/{name_}")
+            lt.CreateIntensityAttr(float(power * BRIGHTNESS))
+            lt.CreateAngleAttr(3.0)
+            b = unit(frm)
+            x = unit(np.cross(u, b))
+            UsdGeom.Xformable(lt).AddTransformOp().Set(matrix(x, np.cross(b, x), b))
+        UsdLux.DomeLight.Define(stage, "/Flow/Lights/Soft").CreateIntensityAttr(float(450 * BRIGHTNESS))
+        layer.Save()
+        return path
+
+    def design_parts(self, stage, i, drop_shroud=False):
+        out = []
+        for imp in stage.GetPrimAtPath(f"/Flow/Design_{i + 1}/Model").GetChildren():
+            for sec in [s for s in imp.GetChildren() if s.GetName().startswith("Sector_")]:
+                for part in list(sec.GetChildren()):
+                    if part.GetName() == "shroud" and drop_shroud:
+                        part.SetActive(False)
+                    elif part.GetName() in self.part_names:
+                        out.append(part)
+        return out
+
+
+def smooth_cameras(ticks, n):
+    """ticks = [(time, 4x4)] -> one clean camera matrix per frame, hand movement smoothed over ~half a second."""
+    t = np.array([a for a, _ in ticks])
+    M = np.array([b for _, b in ticks], float).reshape(len(ticks), 16)
+    F = np.stack([np.interp(np.arange(n) / FPS, t, M[:, k]) for k in range(16)], 1)
+    w = np.hanning(15)[1:-1]
+    pad = np.pad(F, ((6, 6), (0, 0)), mode="edge")
+    F = np.stack([np.convolve(pad[:, k], w / w.sum(), mode="valid") for k in range(16)], 1).reshape(n, 4, 4)
+    for A in F:
+        A[2, :3] = unit(A[2, :3])
+        A[0, :3] = unit(np.cross(A[1, :3], A[2, :3]))
+        A[1, :3] = np.cross(A[2, :3], A[0, :3])
+        A[:, 3] = (0, 0, 0, 1)
+    return F
+
+
+# ==================================================================== the panel
+def C(r, g, b, a=255):
+    return (a << 24) | (b << 16) | (g << 8) | r
+
+
+WHITE, SOFT, DIM = C(255, 255, 255), C(196, 207, 222), C(140, 153, 172)
+BLUE, ORANGE, BTN = C(64, 200, 235), C(255, 176, 84), C(44, 56, 74)
+
+
+def fmt(v):
+    v = float(v)
+    return "0" if v == 0 else f"{v:.0f}" if abs(v) >= 1000 else f"{v:.3g}"
+
+
+class Panel:
+    def __init__(self, flow):
+        import omni.kit.app
+        import omni.ui as ui
+        import omni.usd
+        from omni.kit.viewport.utility import get_active_viewport_window
+        self.ui, self.flow = ui, flow
+        self.ctx = omni.usd.get_context()
+        self.stage = self.ctx.get_stage()
+        n = len(flow.geoms)
+        self.vis = [UsdGeom.Imageable(self.stage.GetPrimAtPath(f"/Flow/Design_{i + 1}")).GetVisibilityAttr() for i in range(n)]
+        self.paint = [[(p.GetName(), UsdGeom.PrimvarsAPI(p).GetPrimvar("displayColor"))
+                       for p in flow.design_parts(self.stage, i)] for i in range(n)]
+        self.state = (0, flow.quantities[0], flow.sources[0][0], True)
+        self.worn = [(i, *self.state[1:]) for i in range(n)]
+        self.recording, self.busy, self.edit, self.log, self.ticks = False, False, False, [], []
+        self.window = get_active_viewport_window()
+        self.frame = self.window.get_frame("flow_panel")
+        self.draw()
+        self.controls = ui.Window("Flow video", width=300, height=150)
+        with self.controls.frame:
+            with ui.VStack(spacing=6, style={"margin": 2}):
+                self.rec_btn = ui.Button("Record my changes", clicked_fn=self.toggle, height=34)
+                ui.Button("Reset camera", clicked_fn=self.reset_camera, height=26)
+                self.info = ui.Label("", height=40, word_wrap=True)
+        self.sub = omni.kit.app.get_app().get_update_event_stream().create_subscription_to_pop(self.tick, name="flow panel")
+
+    # ---------------------------------------------------------------- look
+    def text(self, s, size=14, col=SOFT, h=18, **k):
+        return self.ui.Label(s, height=h, style={"font_size": size, "color": col}, **k)
+
+    def card(self, inside):
+        ui = self.ui
+        with ui.VStack(width=CARD):
+            ui.Spacer(height=ui.Fraction(1))
+            z = ui.ZStack(height=0, content_clipping=True)
+            with z:
+                ui.Rectangle(style={"background_color": C(14, 20, 31, 235), "border_radius": 10,
+                                    "border_width": 1, "border_color": C(70, 88, 112, 170)})
+                with ui.HStack():
+                    ui.Spacer(width=16)
+                    with ui.VStack(height=0):
+                        ui.Spacer(height=14)
+                        inside()
+                        ui.Spacer(height=14)
+                    ui.Spacer(width=16)
+            ui.Spacer(height=ui.Fraction(1))
+        return z
+
+    def draw(self):
+        ui = self.ui
+        self.frame.clear()
+        with self.frame:
+            with ui.HStack():
+                ui.Spacer(width=20)
+                self.left = self.card(self.draw_results)
+                ui.Spacer(width=ui.Fraction(1))
+                self.right = self.card(self.draw_controls)
+                ui.Spacer(width=20)
+        self.refresh()
+
+    def buttons(self, options, pick):
+        ui, out = self.ui, {}
+        with ui.HStack(height=30, spacing=5):
+            for key, name in options:
+                out[key] = ui.Button(name, clicked_fn=lambda k=key: pick(k))
+        return out
+
+    def draw_controls(self):
+        ui, f = self.ui, self.flow
+        self.text(TITLE, 22, WHITE, 26)
+        self.text(SUBTITLE, 14, SOFT, 18)
+        ui.Spacer(height=14)
+        self.text("Geometry")
+        ui.Spacer(height=4)
+        self.b_geom = self.buttons([(i, g["label"].replace("Geometry ", "")) for i, g in enumerate(f.geoms)],
+                                   lambda k: self.choose(g=k))
+        ui.Spacer(height=10)
+        self.sliders = []
+        for name in f.param_names:
+            self.text(name)
+            ui.Spacer(height=3)
+            s = ui.FloatSlider(min=0.0, max=1.0, height=18, style={
+                "draw_mode": ui.SliderDrawMode.FILLED, "background_color": BTN, "secondary_color": BLUE,
+                "color": WHITE, "border_radius": 5, "font_size": 13})
+            s.model.add_begin_edit_fn(lambda m: setattr(self, "edit", True))
+            s.model.add_end_edit_fn(lambda m: self.released())
+            self.sliders.append(s)
+            ui.Spacer(height=7)
+        ui.Spacer(height=5)
+        self.text("Quantity")
+        ui.Spacer(height=4)
+        self.b_q = self.buttons([(q, q.replace("Mach_rel", "Mach")) for q in f.quantities], lambda k: self.choose(q=k))
+        ui.Spacer(height=10)
+        self.text("Show")
+        ui.Spacer(height=4)
+        self.b_src = {}
+        for k in range(0, len(f.sources), 2):
+            self.b_src.update(self.buttons(f.sources[k:k + 2], lambda q: self.choose(src=q)))
+            ui.Spacer(height=5)
+        ui.Spacer(height=5)
+        self.text("Colour range")
+        ui.Spacer(height=4)
+        self.b_rng = self.buttons([(True, "All geometries"), (False, "This one")], lambda k: self.choose(shared=k))
+
+    def draw_results(self):
+        self.results = self.ui.Frame(height=0)
+
+    def fill_results(self):
+        ui, f = self.ui, self.flow
+        g, q, src, shared = self.state
+        geom, st = f.geoms[g], f.stats(g, q)
+        ai = "pred" in st
+        lo, hi = f.limits(g, q, src, shared)
+        right = {"alignment": ui.Alignment.RIGHT_CENTER}
+        with self.results:
+            with ui.VStack(height=0):
+                self.text(f"{geom['label']}  |  {QUANTITY_NAMES.get(q, q)}", 18, WHITE, 24)
+                self.text(dict(f.sources)[src], 14, BLUE if src == "pred" else ORANGE if src == "truth" else SOFT)
+                ui.Spacer(height=10)
+                with ui.HStack(height=14):
+                    lut = f.lut(src)
+                    for k in np.linspace(0, len(lut) - 1, 64).astype(int):
+                        ui.Rectangle(style={"background_color": C(*[int(round(255 * float(v))) for v in lut[k]])})
+                with ui.HStack(height=18):
+                    self.text(fmt(lo), 13)
+                    self.text(fmt((lo + hi) / 2), 13, alignment=ui.Alignment.CENTER)
+                    self.text(fmt(hi), 13, **right)
+                ui.Spacer(height=12)
+                rows = [("", "CFD", "AI")] + [(n, fmt(st["truth"][k]), fmt(st["pred"][k]) if ai else "")
+                                              for k, n in enumerate(("Min", "Mean", "Max"))]
+                for k, (a, b, c_) in enumerate(rows):
+                    with ui.HStack(height=19):
+                        self.text(a, 14, SOFT, 19)
+                        self.text(b, 14, ORANGE if k == 0 else WHITE, 19, **right)
+                        if ai:
+                            self.text(c_, 14, BLUE if k == 0 else WHITE, 19, **right)
+                if ai:
+                    with ui.HStack(height=19):
+                        self.text("Mean error (of range)", 14, SOFT, 19)
+                        self.text(f"{st['mae']:.2f} %", 14, WHITE, 19, width=70, **right)
+                ui.Spacer(height=12)
+                self.text("Hub average, eye to rim", 14)
+                ui.Spacer(height=4)
+                lines = [("truth", ORANGE)] + ([("pred", BLUE)] if ai else [])
+                data = [[float(v) for v in f.profile(g, q, s)] for s, _ in lines]
+                lo_, hi_ = min(map(min, data)), max(map(max, data))
+                pad = 0.08 * max(hi_ - lo_, 1e-9)
+                with ui.ZStack(height=78):
+                    ui.Rectangle(style={"background_color": C(24, 33, 48), "border_radius": 5})
+                    for (_, col), d in zip(lines, data):
+                        ui.Plot(ui.Type.LINE, lo_ - pad, hi_ + pad, *d, height=78,
+                                style={"color": col, "background_color": C(0, 0, 0, 0)})
+                names = f.index.get("kpi_names", [])
+                if SHOW_KPIS and names and geom.get("kpi"):
+                    ui.Spacer(height=12)
+                    for n, v in zip(names, geom["kpi"]):
+                        with ui.HStack(height=19):
+                            self.text(n, 14, SOFT, 19)
+                            self.text(f"{float(v):.4g}", 14, WHITE, 19, **right)
+                if NOTE:
+                    ui.Spacer(height=8)
+                    self.text(NOTE, 12, DIM, 16)
+
+    def refresh(self):
+        g, q, src, shared = self.state
+        for group, now in ((self.b_geom, g), (self.b_q, q), (self.b_src, src), (self.b_rng, shared)):
+            for key, b in group.items():
+                on = key == now
+                b.style = {"Button": {"background_color": BLUE if on else BTN, "border_radius": 6, "margin": 0},
+                           "Button:hovered": {"background_color": BLUE if on else C(62, 78, 102)},
+                           "Button.Label": {"color": C(8, 16, 26) if on else WHITE, "font_size": 14}}
+        for s, v in zip(self.sliders, self.flow.params[g]):
+            s.model.set_value(float(v))
+        self.results.clear()
+        self.fill_results()
+
+    # ---------------------------------------------------------------- behaviour
+    def choose(self, g=None, q=None, src=None, shared=None):
+        if self.busy:
+            return
+        a = self.state
+        self.apply((a[0] if g is None else g, a[1] if q is None else q, a[2] if src is None else src,
+                    a[3] if shared is None else shared))
+        if self.recording:
+            self.log.append((time.time() - self.t0, self.state))
+
+    def apply(self, new):
+        old, self.state = self.state[0], new
+        if self.worn[new[0]] != new:
+            for name, pv in self.paint[new[0]]:
+                pv.Set(self.flow.colours(new, name))
+            self.worn[new[0]] = new
+        if old != new[0]:
+            self.vis[new[0]].Set(UsdGeom.Tokens.inherited)
+            self.vis[old].Set(UsdGeom.Tokens.invisible)
+        self.refresh()
+
+    def released(self):
+        """A slider was let go: take the closest geometry that has really been computed."""
+        self.edit = False
+        p = np.array([s.model.get_value_as_float() for s in self.sliders])
+        self.choose(g=int(np.argmin(np.linalg.norm(self.flow.params - p, axis=1))))
+
+    def camera(self):
+        return np.array(UsdGeom.Xformable(self.stage.GetPrimAtPath("/Flow/PanelCam")).ComputeLocalToWorldTransform(
+            Usd.TimeCode.Default()), float)
+
+    def reset_camera(self):
+        UsdGeom.Xformable(self.stage.GetPrimAtPath("/Flow/PanelCam")).GetOrderedXformOps()[0].Set(self.flow.home)
+
+    def tick(self, _):
+        if self.ctx.get_stage() != self.stage:
+            self.close()
+            return
+        if self.recording:
+            t = time.time() - self.t0
+            self.ticks.append((t, self.camera()))
+            self.info.text = f"Recording {t:.0f} s, {len(self.log) - 1} changes"
+
+    # ---------------------------------------------------------------- clicks -> timeline
+    def toggle(self):
+        if self.busy:
+            return
+        if not self.recording:
+            self.t0 = time.time()
+            self.log, self.ticks, self.recording = [(0.0, self.state)], [(0.0, self.camera())], True
+            self.rec_btn.text = "Stop and build movie"
+            return
+        self.ticks.append((time.time() - self.t0, self.camera()))
+        self.recording, self.busy = False, True
+        self.rec_btn.text = "Building..."
+        self.task = asyncio.ensure_future(self.finish())
+
+    def frames(self):
+        """The state shown on every video frame, and [(frame, state)] for the changes."""
+        n = max(int(round(self.ticks[-1][0] * FPS)), 1) + 1
+        states = [self.log[0][1]] * n
+        for t, s in self.log[1:]:
+            f = min(max(int(round(t * FPS)), 1), n - 1)
+            states[f:] = [s] * (n - f)
+        return states, [(f, s) for f, s in enumerate(states) if f == 0 or s != states[f - 1]]
+
+    async def finish(self):
+        try:
+            states, changes = self.frames()
+            try:
+                await self.pictures(changes)
+            except Exception:
+                traceback.print_exc()
+                print("[Panel] the panel pictures failed; the movie scene is still being built")
+            print(f"[Panel] building the movie scene: {len(states)} frames, {len(changes) - 1} changes ...")
+            path = self.flow.scene("flow_movie.usdc", states, smooth_cameras(self.ticks, len(states)))
+            self.close()
+            await open_scene(path, "/Flow/MovieCam")
+            import omni.timeline
+            tl = omni.timeline.get_timeline_interface()
+            tl.set_time_codes_per_second(FPS)
+            tl.set_start_time(0.0)
+            tl.set_end_time((len(states) - 1) / FPS)
+            tl.set_current_time(0.0)
+            print(f"[Panel] movie scene ready. Press Play to check, then Movie Capture: camera MovieCam, "
+                  f"frames 0-{len(states) - 1}, {FPS} fps. To get the panel back, run this script again")
+        except Exception:
+            traceback.print_exc()
+            self.busy = False
+            self.rec_btn.text = "Record my changes"
+
+    async def pictures(self, changes):
+        """One picture of each card per change, to lay over the movie while editing."""
+        import omni.kit.app
+        import omni.kit.renderer_capture
+        from PIL import Image
+        app = omni.kit.app.get_app()
+        grab = omni.kit.renderer_capture.acquire_renderer_capture_interface()
+        folder = os.path.join(SAVE_TO, time.strftime("panel_%Y%m%d_%H%M%S"))
+        os.makedirs(folder, exist_ok=True)
+        scale, lines = self.ui.Workspace.get_dpi_scale(), []
+        for k, (f, s) in enumerate(changes):
+            self.apply(s)
+            for _ in range(12):
+                await app.next_update_async()
+            raw = os.path.join(folder, "_window.png")
+            if os.path.exists(raw):
+                os.remove(raw)
+            grab.capture_next_frame_swapchain(raw)
+            await app.next_update_async()
+            grab.wait_async_capture()
+            for _ in range(60):
+                if os.path.exists(raw) and os.path.getsize(raw) > 0:
+                    break
+                await app.next_update_async()
+            with Image.open(raw) as im:
+                for side, z in (("left", self.left), ("right", self.right)):
+                    x, y, w, h = z.screen_position_x, z.screen_position_y, z.computed_width, z.computed_height
+                    im.crop([int(round(v * scale)) for v in (x, y, x + w, y + h)]).save(
+                        os.path.join(folder, f"{k:02d}_{side}.png"))
+            os.remove(raw)
+            lines.append(f"{k:02d}   frame {f:5d}   {f / FPS:6.2f} s   {self.flow.geoms[s[0]]['label']}, {s[1]}, "
+                         f"{dict(self.flow.sources)[s[2]]}, range: {'all geometries' if s[3] else 'this one'}")
+        with open(os.path.join(folder, "changes.txt"), "w") as out:
+            out.write("Panel pictures and when each one starts in the movie\n\n" + "\n".join(lines) + "\n")
+        print(f"[Panel] panel pictures: {folder}")
+
+    def close(self):
+        self.sub = None
+        for act in (lambda: self.frame.clear(), lambda: setattr(self.controls, "visible", False)):
+            try:
+                act()
+            except Exception:
+                pass
+
+
+async def open_scene(path, camera):
+    import carb.settings
+    import omni.kit.app
+    import omni.usd
+    app, ctx = omni.kit.app.get_app(), omni.usd.get_context()
+    await ctx.open_stage_async(path)
+    for _ in range(20):
+        await app.next_update_async()
+    s = carb.settings.get_settings()
+    s.set("/rtx/background/source/type", 2)
+    s.set("/rtx/background/source/color", list(BACKGROUND))
+    for k in ("guide/grid", "guide/axis", "hud"):
+        s.set(f"/persistent/app/viewport/Viewport/Viewport0/{k}/visible", False)
+    try:
+        import omni.kit.actions.core
+        omni.kit.actions.core.get_action_registry().execute_action(
+            "omni.kit.viewport.menubar.lighting", "set_lighting_mode_stage")
+    except Exception:
+        pass
+    from omni.kit.viewport.utility import get_active_viewport
+    get_active_viewport().camera_path = camera
+    ctx.get_selection().clear_selected_prim_paths()
+
+
+async def start():
+    try:
+        import omni.usd
+        ctx = omni.usd.get_context()
+        old = getattr(builtins, "_FLOW_PANEL_OBJ", None)
+        if old is not None:
+            old.close()
+            builtins._FLOW_PANEL_OBJ = None
+        older = getattr(builtins, "_SURROGATE_PANEL_OBJ", None)
+        if older is not None:
+            try:
+                older.window.visible = False
+            except Exception:
+                pass
+        lib = find_library()
+        if os.path.basename(ctx.get_stage_url() or "") in ("flow_panel.usdc", "flow_movie.usdc"):
+            await ctx.close_stage_async()
+        flow = Flow(lib)
+        flow.measure()
+        await open_scene(flow.scene("flow_panel.usdc"), "/Flow/PanelCam")
+        builtins._FLOW_PANEL_OBJ = Panel(flow)
+        print("[Panel] ready. Press 'Record my changes' in the small window when you want to make the video")
+    except Exception:
+        traceback.print_exc()
+
+
+if __name__ == "__main__":
+    asyncio.ensure_future(start())
