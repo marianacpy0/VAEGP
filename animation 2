@@ -1,0 +1,49 @@
+"""
+1-minute test: which kinds of animation does this Isaac Sim actually play?
+Open library_t40_pred/library.usda (fresh, no other scripts), run this, then drag the
+timeline slowly from frame 0 to 96 and watch. Report which of the 4 tests change.
+
+ frames  0-24   TEST 1: metal impeller fades from solid to transparent (material opacity)
+ frames 24-48   TEST 2: metal impeller fades to black (material colour)
+ frames 48-72   TEST 3: metal impeller hidden at frame 60 (visibility)
+ frames 72-96   TEST 4: metal impeller shrinks to nothing (scale)
+Close the stage WITHOUT saving afterwards.
+"""
+import omni.usd
+from pxr import Gf, Sdf, Usd, UsdGeom, UsdShade
+
+stage = omni.usd.get_context().get_stage()
+metal = stage.GetPrimAtPath("/Library/Painted")
+UsdGeom.Imageable(metal).GetVisibilityAttr().Set(UsdGeom.Tokens.inherited)
+stage.SetStartTimeCode(0)
+stage.SetEndTimeCode(96)
+stage.SetTimeCodesPerSecond(24)
+try:
+    import omni.timeline
+    tl = omni.timeline.get_timeline_interface()
+    tl.set_time_codes_per_second(24)
+    tl.set_start_time(0.0)
+    tl.set_end_time(4.0)
+except Exception:
+    pass
+
+mat = UsdShade.Material.Define(stage, "/Library/TestLooks/Metal")
+sh = UsdShade.Shader.Define(stage, "/Library/TestLooks/Metal/Surface")
+sh.CreateIdAttr("UsdPreviewSurface")
+col = sh.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f)
+opa = sh.CreateInput("opacity", Sdf.ValueTypeNames.Float)
+sh.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(0.6)
+sh.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.35)
+mat.CreateSurfaceOutput().ConnectToSource(sh.ConnectableAPI(), "surface")
+UsdShade.MaterialBindingAPI.Apply(metal).Bind(mat, UsdShade.Tokens.strongerThanDescendants)
+
+T = Usd.TimeCode
+opa.Set(1.0, T(0)); opa.Set(0.0, T(23)); opa.Set(1.0, T(24))                       # test 1
+grey, black = Gf.Vec3f(0.55, 0.56, 0.58), Gf.Vec3f(0, 0, 0)
+col.Set(grey, T(24)); col.Set(black, T(47)); col.Set(grey, T(48))                   # test 2
+vis = UsdGeom.Imageable(metal).GetVisibilityAttr()
+vis.Set(UsdGeom.Tokens.inherited, T(0)); vis.Set(UsdGeom.Tokens.invisible, T(60))   # test 3
+vis.Set(UsdGeom.Tokens.inherited, T(72))
+sc = UsdGeom.Xformable(metal).AddScaleOp(opSuffix="test")                            # test 4
+sc.Set(Gf.Vec3f(1, 1, 1), T(72)); sc.Set(Gf.Vec3f(0.001, 0.001, 0.001), T(95))
+print("[Test] drag the timeline 0 -> 96 and note which of the 4 tests change. Close without saving after.")
